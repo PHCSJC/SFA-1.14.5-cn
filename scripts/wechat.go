@@ -12,8 +12,7 @@ import (
 // core/pktconns/wechat/obfs.go.
 //
 // The server expects every UDP datagram to start with a 13-byte prefix that
-// looks like a WeChat video call payload, and the real QUIC bytes to follow it.
-// The prefix is:
+// looks like a WeChat video call payload, and the real QUIC bytes to follow it:
 //
 //	[0]      0xa1                 fixed
 //	[1]      0x08                 fixed
@@ -26,11 +25,17 @@ import (
 //	[11]     0x22                 fixed
 //	[12]     0x30                 fixed
 //
-// On top of that header hysteria v1 optionally applies XPlus obfuscation to the
-// payload only (not to the 13-byte header). Both layers are required when the
+// The header is per *datagram*, not per stream: hysteria v1 wraps a
+// net.PacketConn (core/pktconns/wechat/obfs.go implements ReadFrom/WriteTo),
+// so every QUIC packet carries its own header. sing's UDP dialer returns a
+// connected socket where one Write is one datagram, so wrapping it here keeps
+// the same one-header-per-packet behaviour.
+//
+// On top of the header hysteria v1 optionally applies XPlus obfuscation to the
+// payload only (never to the 13-byte header). Both layers are active when the
 // server config has `protocol: wechat-video` plus `obfs: <password>`.
 const (
-	wechatHeaderLen = 13
+	wechatHeaderLen  = 13
 	wechatMaxUDPSize = 65535
 )
 
@@ -41,8 +46,12 @@ type WeChatConn struct {
 	// when the server has no `obfs` password.
 	payloadCodec *XPlusCodec
 
-	readMu  sync.Mutex
+	readMu sync.Mutex
 	readBuf []byte
+	// readLeft holds decoded plaintext that did not fit into the caller's
+	// buffer. Dropping it would corrupt the QUIC byte stream, which reads in
+	// small chunks and expects a stream-like conn.
+	readLeft []byte
 
 	writeMu  sync.Mutex
 	writeBuf []byte
@@ -68,36 +77,46 @@ func NewWeChatConn(conn net.Conn, obfsPassword string) *WeChatConn {
 }
 
 func (c *WeChatConn) Read(p []byte) (n int, err error) {
-	for {
-		c.readMu.Lock()
-		n, err = c.Conn.Read(c.readBuf)
-		if err != nil {
-			c.readMu.Unlock()
-			return 0, err
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+
+	// Serve leftovers from the previous datagram first.
+	if len(c.readLeft) > 0 {
+		n = copy(p, c.readLeft)
+		c.readLeft = c.readLeft[n:]
+		if len(c.readLeft) == 0 {
+			c.readLeft = nil
 		}
-		if n <= wechatHeaderLen {
-			// Header-only or truncated datagram: drop it and keep reading, the
-			// same way hysteria v1 does (`if n <= 13 { return 0, addr, err }`).
-			c.readMu.Unlock()
-			if err != nil {
-				return 0, err
-			}
+		return n, nil
+	}
+
+	for {
+		rn, rerr := c.Conn.Read(c.readBuf)
+		if rerr != nil {
+			return 0, rerr
+		}
+		if rn <= wechatHeaderLen {
+			// Header-only or truncated datagram: not a usable QUIC packet.
 			continue
 		}
-		payload := c.readBuf[wechatHeaderLen:n]
+		payload := c.readBuf[wechatHeaderLen:rn]
+
 		var out []byte
 		if c.payloadCodec != nil {
 			decoded, ok := c.payloadCodec.Decode(payload, nil)
 			if !ok || len(decoded) == 0 {
-				c.readMu.Unlock()
 				continue
 			}
 			out = decoded
 		} else {
 			out = payload
 		}
+
 		n = copy(p, out)
-		c.readMu.Unlock()
+		if n < len(out) {
+			// Keep the remainder for the next Read instead of truncating.
+			c.readLeft = append([]byte(nil), out[n:]...)
+		}
 		return n, nil
 	}
 }
