@@ -97,6 +97,38 @@ must("""		if c.xplusPassword == "" {
 """,
      "dialFunc switch")
 
+# Reserve room for the 13-byte WeChat header.
+#
+# quic-go sizes its UDP payload from the path MTU and knows nothing about the
+# outer obfuscation layer. hysteria v1 has the same layering and the same
+# constraint, but it caps the datagram at 1250 (protocol.MinInitialPacketSize)
+# rather than letting PMTUD grow it. If sing-quic keeps its default sizing, the
+# 13-byte header pushes each datagram past the MTU, the kernel fragments or drops
+# it, and the observable symptom is a connection that *opens* (QUIC handshake
+# completes on small packets) but whose TLS stream stalls — pages stay blank
+# while `outbound/hysteria` logs look healthy.
+#
+# So when the protocol adds a header, force InitialPacketSize down by exactly
+# that much and pin it, instead of trusting PMTUD to discover a safe size.
+must("""	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
+""",
+"""	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
+	if options.Protocol == "wechat-video" {
+		// Leave room for the 13-byte WeChat video header on every datagram.
+		// 1250 is quic-go's protocol.MinInitialPacketSize; subtracting the
+		// header keeps the on-wire datagram under the usual 1280 IPv6 minimum
+		// MTU so it never needs fragmentation.
+		const wechatHeaderReserve = wechatHeaderLen
+		const basePacketSize = 1250
+		safe := basePacketSize - wechatHeaderReserve
+		if quicConfig.InitialPacketSize == 0 || quicConfig.InitialPacketSize > uint16(safe) {
+			quicConfig.InitialPacketSize = uint16(safe)
+		}
+		quicConfig.DisablePathMTUDiscovery = true
+	}
+""",
+     "wechat MTU reserve")
+
 open(path, "w").write(src)
 print("client.go patched")
 PY
