@@ -256,7 +256,15 @@ must("""	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 # The server side already copes with the payload overtaking the request: its
 # routeUDPMessage holds unknown session ids and flushes them once handleUDP
 # registers the session (see the UDP 0-RTT patch notes).
-must("""	stream, err := conn.quicConn.OpenStream()
+must("""	conn, err := c.offerWithStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.releaseStream(false)
+	if conn.udpDisabled {
+		return nil, E.New("UDP disabled by server")
+	}
+	stream, err := conn.quicConn.OpenStream()
 	if err != nil {
 		return nil, err
 	}
@@ -316,8 +324,33 @@ must("""	stream, err := conn.quicConn.OpenStream()
 	return clientPacketConn, nil
 }
 """,
-"""	stream, err := conn.quicConn.OpenStream()
+"""	conn, err := c.offerWithStream(ctx)
 	if err != nil {
+		return nil, err
+	}
+	// Deliberately NOT deferred. Upstream released the stream pin here, which
+	// was correct while the session was fully established before returning.
+	// With 0-RTT the function returns while a goroutine still reads
+	// serverResponse and while the caller owns a live PacketConn, so an early
+	// release lets releaseStream() observe streams==0 and tear down the whole
+	// QUIC transport as soon as that PacketConn closes. Every fresh DNS lookup
+	// opens and closes one, so each lookup rebuilt the tunnel -- the
+	// intermittent 5s resolver timeout. Released exactly once instead, from the
+	// PacketConn cleanup (session over) or an early-return path.
+	streamReleased := false
+	releaseStreamOnce := func() {
+		if !streamReleased {
+			streamReleased = true
+			conn.releaseStream(false)
+		}
+	}
+	if conn.udpDisabled {
+		releaseStreamOnce()
+		return nil, E.New("UDP disabled by server")
+	}
+	stream, err := conn.quicConn.OpenStream()
+	if err != nil {
+		releaseStreamOnce()
 		return nil, err
 	}
 
@@ -334,6 +367,7 @@ must("""	stream, err := conn.quicConn.OpenStream()
 	buffer.Release()
 	if err != nil {
 		stream.Close()
+		releaseStreamOnce()
 		return nil, err
 	}
 
@@ -349,6 +383,7 @@ must("""	stream, err := conn.quicConn.OpenStream()
 	case <-conn.connDone:
 		conn.access.Unlock()
 		stream.Close()
+		releaseStreamOnce()
 		return nil, E.Errors(conn.connErr, os.ErrClosed)
 	default:
 	}
@@ -393,6 +428,8 @@ must("""	stream, err := conn.quicConn.OpenStream()
 """,
      "0-RTT ListenPacket")
 
+
+
 # The old ListenPacket was the only user of sing/common/debug; leaving the
 # import behind breaks the build with "imported and not used".
 must("""	"github.com/sagernet/sing/common/debug"
@@ -413,6 +450,9 @@ must("""	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, func() {
 			stream.CancelRead(0)
 			stream.Close()
 			conn.releaseUDPSession(sessionID)
+			// Session is over; only now is it safe to drop the pin that keeps
+			// the QUIC connection alive.
+			releaseStreamOnce()
 		})
 """,
      "client passes outer header")
