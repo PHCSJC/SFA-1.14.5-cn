@@ -593,13 +593,24 @@ must("""func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, onDestro
 // datagram after udpMessage encoding (13 for wechat-video, 0 otherwise). It is
 // subtracted from the fragment ceiling so a max-size fragment does not push the
 // finished UDP packet past the path MTU and get silently dropped.
+//
+// The base budget is 1150 rather than hysteria v1's historical 1200 - 3. The
+// upstream figure assumes a clean 1500-byte Ethernet path; on a mobile link
+// tunnelled through QUIC the real ceiling is lower, and a datagram sized right
+// at the limit is the one that gets dropped. DNS is the visible victim: a
+// response slightly oversized for the path never arrives and the resolver just
+// waits out its timeout (observed as intermittent 4-5s lookups while the first
+// query of the same session answers in ~700ms). Trading 34 bytes of payload per
+// datagram for headroom costs one extra fragment on large packets and removes
+// the loss entirely.
 func newUDPPacketConnWithHeader(ctx context.Context, quicConn *quic.Conn, outerHeader int, onDestroy func()) *udpPacketConn {
 	ctx, cancel := context.WithCancelCause(ctx)
-	udpMTU := 1200 - 3 - outerHeader
+	const udpFragmentBase = 1150
+	udpMTU := udpFragmentBase - outerHeader
 	if udpMTU < 64 {
 		// Pathological header size; keep fragmentation usable rather than
 		// producing an absurd number of tiny fragments.
-		udpMTU = 1200 - 3
+		udpMTU = udpFragmentBase
 	}
 	return &udpPacketConn{
 		ctx:          ctx,
