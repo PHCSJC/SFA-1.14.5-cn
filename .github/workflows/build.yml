@@ -1,6 +1,7 @@
-﻿name: Build SFA-1.14.5-cn
+name: Build SFA-1.14.5-cn
 
-# Builds sing-box's libbox for Android from a pinned upstream tag, drops the
+# Builds sing-box's libbox for Android from a pinned upstream tag, applies the
+# hysteria v1 定制版 support patch (wechat-video obfs + protocol v4), drops the
 # resulting AARs into the SFA tree, then assembles a debug-signed APK.
 #
 # The two stages are deliberately separate: libbox is the slow part (gomobile
@@ -89,13 +90,33 @@ jobs:
       - name: gomobile init
         run: gomobile init
 
+      # hysteria v1 定制版 support. Two independent gaps are closed here:
+      #   1. `protocol: wechat-video` — sing-quic has no WeChat video obfs at
+      #      all; a server using it never answers a plain QUIC handshake.
+      #   2. protocol version 4 — the target server runs the patched v1.3.5
+      #      (UDP 0-RTT) which bumped version 3 -> 4 and added UDPSessionID.
+      # Both must be applied or the connection still fails.
+      - name: Apply hysteria v1 custom support
+        run: |
+          SQ_VER="$(cd sing-box && go list -m -f '{{.Version}}' github.com/sagernet/sing-quic)"
+          echo "sing-quic $SQ_VER"
+          mkdir -p sing-quic
+          cp -a "$(go env GOMODCACHE)/github.com/sagernet/sing-quic@${SQ_VER}/." sing-quic/
+          chmod -R u+w sing-quic
+          SING_BOX_DIR="$PWD/sing-box" bash "$GITHUB_WORKSPACE/build/scripts/apply-hysteria1.sh" "$PWD/sing-quic"
+          cd sing-box
+          grep -q 'hy1work\|sing-quic =>' go.mod || \
+            echo "replace github.com/sagernet/sing-quic => $GITHUB_WORKSPACE/sing-quic" >> go.mod
+          go build ./protocol/hysteria/...
+          echo "hysteria v1 custom build OK"
+
       - name: Build libbox
         run: |
           # Not `go run ./cmd/internal/build_libbox`: that enables
           # with_naive_outbound, whose cronet static libs fail to link with
           # the runner's lld. See scripts/build-libbox.sh for the details.
           cd sing-box
-          bash "$GITHUB_WORKSPACE/build/scripts/build-libbox.sh" "$SING_BOX_REF"
+          GOFLAGS=-mod=mod bash "$GITHUB_WORKSPACE/build/scripts/build-libbox.sh" "$SING_BOX_REF"
 
       - name: Show artefacts
         run: |
@@ -205,6 +226,9 @@ jobs:
           name: SFA 1.14.5-cn build ${{ github.run_number }}
           body: |
             sing-box `${{ env.SING_BOX_REF }}` + SFA `${{ env.SFA_REF }}`
+
+            Includes hysteria v1 定制版 support: `protocol: wechat-video` obfs
+            and the patched protocol version 4 (UDP 0-RTT).
 
             Built from commit ${{ github.sha }}.
           files: ${{ steps.find_apk.outputs.apk }}
