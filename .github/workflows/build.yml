@@ -96,10 +96,15 @@ jobs:
           mkdir -p sing-quic
           cp -a "$(go env GOMODCACHE)/github.com/sagernet/sing-quic@${SQ_VER}/." sing-quic/
           chmod -R u+w sing-quic
-          SING_BOX_DIR="$PWD/sing-box" bash "$GITHUB_WORKSPACE/build/scripts/apply-hysteria1.sh" "$PWD/sing-quic"
+          # The replace directive must exist BEFORE the patch script's own
+          # verification step, otherwise `go build` resolves sing-quic from the
+          # module cache (unpatched) and fails with
+          #   unknown field Protocol in ...hysteria.ClientOptions
           sed -i "\|replace github.com/sagernet/sing-quic|d" sing-box/go.mod
           echo "replace github.com/sagernet/sing-quic => $GITHUB_WORKSPACE/sing-quic" >> sing-box/go.mod
+          bash "$GITHUB_WORKSPACE/build/scripts/apply-hysteria1.sh" "$PWD/sing-quic"
           cd sing-box
+          grep -n 'replace github.com/sagernet/sing-quic' go.mod
           go build -tags with_gvisor,with_quic ./protocol/hysteria/...
           echo "hysteria v1 custom build OK"
 
