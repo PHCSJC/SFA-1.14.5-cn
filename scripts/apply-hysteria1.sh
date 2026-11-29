@@ -430,6 +430,7 @@ must("""	conn, err := c.offerWithStream(ctx)
 
 
 
+
 # The old ListenPacket was the only user of sing/common/debug; leaving the
 # import behind breaks the build with "imported and not used".
 must("""	"github.com/sagernet/sing/common/debug"
@@ -665,6 +666,27 @@ func newUDPPacketConnWithHeader(ctx context.Context, quicConn *quic.Conn, outerH
 }
 """,
      "udpMTU header reserve")
+
+# TEMP DIAGNOSTIC: log datagram dispatch so we can see whether writePacket is
+# reached at all and what quic-go says about SendDatagram.
+must("""func (c *udpPacketConn) writePacket(message *udpMessage) error {
+	buffer := message.pack()
+	defer buffer.Release()
+	return c.quicConn.SendDatagram(buffer.Bytes())
+}
+""",
+"""func (c *udpPacketConn) writePacket(message *udpMessage) error {
+	buffer := message.pack()
+	defer buffer.Release()
+	err := c.quicConn.SendDatagram(buffer.Bytes())
+	// TEMP diagnostic: println goes to stderr, which lands in logcat, so we can
+	// see whether datagrams are dispatched and what quic-go reports.
+	println("hy1-dgram sid=", int32(message.sessionID), "len=", int32(buffer.Len()), "failed=", err != nil)
+	return err
+}
+""",
+     "diagnostic dgram log")
+
 
 open(path, "w").write(src)
 print("packet.go patched")
