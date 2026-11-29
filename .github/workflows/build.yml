@@ -31,6 +31,24 @@ env:
   # gomobile must be the sagernet fork; the stock one fails to link against
   # Go 1.26 with `invalid reference to os.checkPidfdOnce`.
   GOMOBILE_VERSION: 'v0.1.12'
+  # Fixed signing identity.
+  #
+  # Why this exists: GitHub runners generate a fresh ~/.android/debug.keystore
+  # per run, so every build used to get a *different* signature. That made
+  # in-place updates impossible -- `adb install -r` failed with
+  #   INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match
+  # and any device already running an older build had to be wiped.
+  #
+  # SFA reads its signing config from LOCAL_PROPERTIES (base64 of a
+  # java.util.Properties blob: KEYSTORE_PASS / ALIAS_NAME / ALIAS_PASS) plus
+  # app/release.keystore. The "Materialise fixed signing keystore" step writes
+  # both, so the signature is now stable across runs and every future build can
+  # be installed over the previous one without uninstalling.
+  #
+  # This is a throwaway self-signed identity for a personal build; the password
+  # is intentionally not a secret. Rotating it would break in-place updates on
+  # every device running this build, so keep it as is.
+  LOCAL_PROPERTIES: 'S0VZU1RPUkVfUEFTUz1zZmEyMDI2c2lnbgpBTElBU19OQU1FPXNmYQpBTElBU19QQVNTPXNmYTIwMjZzaWduCg=='
 
 jobs:
   libbox:
@@ -177,6 +195,17 @@ jobs:
 
       - name: Apply China customisations
         run: bash "$GITHUB_WORKSPACE/build/scripts/apply-patches.sh" "$GITHUB_WORKSPACE/sfa"
+
+      # Materialise the fixed signing keystore so every build shares one
+      # signature and installs over the previous one. See the LOCAL_PROPERTIES
+      # note in the env block for why this matters.
+      - name: Materialise fixed signing keystore
+        run: |
+          base64 -d "$GITHUB_WORKSPACE/build/scripts/sfa-release.keystore.b64" \
+            > sfa/app/release.keystore
+          ls -l sfa/app/release.keystore
+          keytool -list -keystore sfa/app/release.keystore \
+            -storepass sfa2026sign -alias sfa | grep -E 'Your keystore|sfa'
 
       - name: Gradle cache
         uses: actions/cache@v4
