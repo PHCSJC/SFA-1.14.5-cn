@@ -146,10 +146,15 @@ else:
     print("outbound.go already patched")
 PY
 
-echo "==> verifying build"
-if [ -n "${SING_BOX_DIR:-}" ]; then
-  ( cd "$SING_BOX_DIR" && go build ./protocol/hysteria/... )
-  echo "protocol/hysteria builds"
-fi
-
-echo "done"
+echo "==> done"
+# NOTE: do not verify the build from inside this script.
+#
+# The verify has to happen *after* the caller adds
+#     replace github.com/sagernet/sing-quic => <patched dir>
+# to sing-box/go.mod. If it runs here, the caller has not wired the replace yet,
+# so `go build` resolves sing-quic from the module cache (unpatched) and fails
+# with:
+#     unknown field Protocol in struct literal of type
+#       "github.com/sagernet/sing-quic/hysteria".ClientOptions
+# The workflow runs `go build -tags with_gvisor,with_quic ./protocol/hysteria/...`
+# itself after installing the replace directive.
