@@ -226,24 +226,179 @@ must("""	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 """,
      "wechat MTU reserve")
 
-# UDP session id: allocate it locally and send it inside the request instead of
-# waiting one RTT for the server to hand one back. This is the client half of
-# the server-side 0-RTT patch, which reads clientRequest.UDPSessionID whenever
-# it is non-zero and only falls back to a server-assigned id when it is 0.
-must("""	buffer := WriteClientRequest(ClientRequest{
+# UDP: true 0-RTT session establishment, modelled on hysteria2.
+#
+# Upstream v1 does this per new UDP session:
+#
+#     open a QUIC stream
+#     write clientRequest to it
+#     ReadServerResponse(stream)          <-- blocks a full RTT
+#     register udpConnMap[response.UDPSessionID]
+#     ...only now can the first datagram leave
+#
+# That is one round trip of dead time before any payload moves. hysteria2 does
+# not do it: it picks the session id locally (`sessionID = conn.udpSessionID++`)
+# and returns the PacketConn immediately, letting the server create the session
+# on the first datagram it sees.
+#
+# Symptom of the old behaviour: every fresh UDP session (most visibly a DNS
+# query) costs ~1 RTT, and on a long-haul link it degenerates into the 5s DNS
+# timeout because the server's hold-replay buffer (added by the 0-RTT server
+# patch, 1s TTL) has already been swept by the time the client finally sends.
+#
+# New behaviour, matching hysteria2:
+#
+#   1. allocate the id locally
+#   2. send clientRequest (carrying that id) WITHOUT waiting
+#   3. register udpConnMap[id] and return the PacketConn right away
+#   4. read serverResponse asynchronously, only to surface errors
+#
+# The server side already copes with the payload overtaking the request: its
+# routeUDPMessage holds unknown session ids and flushes them once handleUDP
+# registers the session (see the UDP 0-RTT patch notes).
+must("""	stream, err := conn.quicConn.OpenStream()
+	if err != nil {
+		return nil, err
+	}
+	buffer := WriteClientRequest(ClientRequest{
 		UDP:  true,
 		Host: destination.AddrString(),
 		Port: destination.Port,
 	}, nil)
+	_, err = stream.Write(buffer.Bytes())
+	buffer.Release()
+	if err != nil {
+		stream.Close()
+		return nil, err
+	}
+	response, err := ReadServerResponse(stream)
+	if err != nil {
+		stream.Close()
+		return nil, err
+	}
+	if !response.OK {
+		stream.Close()
+		return nil, E.New("remote error: ", response.Message)
+	}
+	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, func() {
+		stream.CancelRead(0)
+		stream.Close()
+		conn.releaseUDPSession(response.UDPSessionID)
+	})
+	conn.access.Lock()
+	select {
+	case <-conn.connDone:
+		conn.access.Unlock()
+		stream.Close()
+		return nil, E.Errors(conn.connErr, os.ErrClosed)
+	default:
+	}
+	if debug.Enabled {
+		if _, connExists := conn.udpConnMap[response.UDPSessionID]; connExists {
+			conn.access.Unlock()
+			stream.Close()
+			return nil, E.New("udp session id duplicated")
+		}
+	}
+	conn.udpConnMap[response.UDPSessionID] = clientPacketConn
+	conn.access.Unlock()
+	clientPacketConn.sessionID = response.UDPSessionID
+	go func() {
+		holdBuffer := make([]byte, 1024)
+		for {
+			_, hErr := stream.Read(holdBuffer)
+			if hErr != nil {
+				break
+			}
+		}
+		clientPacketConn.closeWithError(E.Cause(net.ErrClosed, "hold stream closed"))
+	}()
+	return clientPacketConn, nil
+}
 """,
-"""	buffer := WriteClientRequest(ClientRequest{
+"""	stream, err := conn.quicConn.OpenStream()
+	if err != nil {
+		return nil, err
+	}
+
+	// 1) The id is ours to pick; the server adopts it when it is non-zero.
+	sessionID := c.nextUDPSessionID()
+
+	buffer := WriteClientRequest(ClientRequest{
 		UDP:          true,
 		Host:         destination.AddrString(),
 		Port:         destination.Port,
-		UDPSessionID: c.nextUDPSessionID(),
+		UDPSessionID: sessionID,
 	}, nil)
+	_, err = stream.Write(buffer.Bytes())
+	buffer.Release()
+	if err != nil {
+		stream.Close()
+		return nil, err
+	}
+
+	// 2) Register and hand the PacketConn back without waiting for
+	// serverResponse. This is what removes the extra RTT.
+	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, func() {
+		stream.CancelRead(0)
+		stream.Close()
+		conn.releaseUDPSession(sessionID)
+	})
+	conn.access.Lock()
+	select {
+	case <-conn.connDone:
+		conn.access.Unlock()
+		stream.Close()
+		return nil, E.Errors(conn.connErr, os.ErrClosed)
+	default:
+	}
+	conn.udpConnMap[sessionID] = clientPacketConn
+	conn.access.Unlock()
+	clientPacketConn.sessionID = sessionID
+
+	// 3) Read serverResponse in the background purely for error reporting.
+	// A rejected session (auth failure, rate limit, ...) has to tear the conn
+	// down, but a healthy one just parks on this read for the session lifetime
+	// and then returns when the stream closes.
+	go func() {
+		response, rErr := ReadServerResponse(stream)
+		if rErr != nil {
+			clientPacketConn.closeWithError(E.Cause(rErr, "read server response"))
+			return
+		}
+		if !response.OK {
+			clientPacketConn.closeWithError(E.New("remote error: ", response.Message))
+			return
+		}
+		// The server echoes the id it settled on. It only differs from ours if
+		// the server had to re-issue it, which would leave the datagram path
+		// pointing at the wrong session -- treat that as fatal for this conn.
+		if response.UDPSessionID != sessionID {
+			clientPacketConn.closeWithError(E.New(
+				"udp session id mismatch: asked ", sessionID,
+				", server used ", response.UDPSessionID))
+			return
+		}
+		holdBuffer := make([]byte, 1024)
+		for {
+			_, hErr := stream.Read(holdBuffer)
+			if hErr != nil {
+				break
+			}
+		}
+		clientPacketConn.closeWithError(E.Cause(net.ErrClosed, "hold stream closed"))
+	}()
+	return clientPacketConn, nil
+}
 """,
-     "UDP request session id")
+     "0-RTT ListenPacket")
+
+# The old ListenPacket was the only user of sing/common/debug; leaving the
+# import behind breaks the build with "imported and not used".
+must("""	"github.com/sagernet/sing/common/debug"
+""",
+"",
+     "drop debug import")
 
 # Random start, then ++ per session, exactly like the patched hysteria client
 # (id := atomic.AddUint32(&c.nextUDPSessionID, 1)). Starting from a random base
