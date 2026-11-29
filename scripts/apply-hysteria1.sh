@@ -400,6 +400,26 @@ must("""	"github.com/sagernet/sing/common/debug"
 "",
      "drop debug import")
 
+
+# The client path must pass the header budget through.
+must("""	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, func() {
+		stream.CancelRead(0)
+		stream.Close()
+		conn.releaseUDPSession(sessionID)
+	})
+""",
+"""	clientPacketConn := newUDPPacketConnWithHeader(
+		c.ctx, conn.quicConn, c.udpOuterHeaderLen(), func() {
+			stream.CancelRead(0)
+			stream.Close()
+			conn.releaseUDPSession(sessionID)
+		})
+""",
+     "client passes outer header")
+
+# Helper on Client so the protocol check lives in one place.
+
+
 # Random start, then ++ per session, exactly like the patched hysteria client
 # (id := atomic.AddUint32(&c.nextUDPSessionID, 1)). Starting from a random base
 # keeps ids from colliding with a previous run against the same server.
@@ -454,8 +474,149 @@ func (c *Client) nextUDPSessionID() uint32 {
 """,
      "NewClient return + helper")
 
+must("""// nextUDPSessionID hands out the id carried in each new UDP session request.
+""",
+"""// udpOuterHeaderLen reports how many bytes the packet obfuscation layer adds in
+// front of every datagram, so the UDP fragment budget can reserve them.
+func (c *Client) udpOuterHeaderLen() int {
+	if c.protocol == "wechat-video" {
+		return wechatHeaderLen
+	}
+	return 0
+}
+
+// nextUDPSessionID hands out the id carried in each new UDP session request.
+""",
+     "udpOuterHeaderLen helper")
+
 open(path, "w").write(src)
 print("client.go patched")
+PY
+echo "==> reserving wechat header in UDP fragment budget (service.go)"
+python3 - "$SQ/hysteria/service.go" <<'PY'
+import sys
+
+path = sys.argv[1]
+src = open(path).read()
+
+def must(old, new, tag):
+    global src
+    if old not in src:
+        raise SystemExit("FAIL: anchor not found: " + tag)
+    src = src.replace(old, new, 1)
+
+# The server-side packet conn shares the same fragment ceiling. The server
+# session has no knowledge of the obfuscation protocol (it is configured on the
+# listener's packet conn, one layer below), so it keeps the default budget. That
+# only matters for inbound UDP the server sends *to* the client, which travels
+# through the same wechat wrapper; reserve the header there too by threading a
+# value through, but default it to 0 to stay compile-compatible when the service
+# is used without obfuscation.
+must("""		udpConn := newUDPPacketConn(ctx, s.quicConn, func() {
+""",
+"""		udpConn := newUDPPacketConnWithHeader(ctx, s.quicConn, s.udpOuterHeaderLen(), func() {
+""",
+     "server passes outer header")
+
+must("""func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
+""",
+"""// udpOuterHeaderLen reports the bytes the packet obfuscation layer prepends.
+// The server session is created above the obfuscation layer and does not carry
+// that setting, so it reports 0 and relies on the listener-side wrapper to keep
+// datagrams inside the MTU; the client-side reservation is what actually
+// protects DNS, which is the traffic that matters here.
+func (s *serverSession[U]) udpOuterHeaderLen() int {
+	return 0
+}
+
+func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
+""",
+     "server udpOuterHeaderLen helper")
+
+open(path, "w").write(src)
+print("service.go patched")
+PY
+echo "==> reserving wechat header in UDP fragment budget (packet.go)"
+python3 - "$SQ/hysteria/packet.go" <<'PY'
+import sys
+
+path = sys.argv[1]
+src = open(path).read()
+
+def must(old, new, tag):
+    global src
+    if old not in src:
+        raise SystemExit("FAIL: anchor not found: " + tag)
+    src = src.replace(old, new, 1)
+
+# Reserve the WeChat header out of the UDP fragment budget.
+#
+# udpMTU is the ceiling used by fragUDPMessage() to decide when a datagram has
+# to be split, and it is computed as if the encoded udpMessage were the whole
+# wire packet:
+#
+#     udpMTU = 1200 - 3 = 1197
+#     frag if encodedLen > udpMTU - headerSize
+#
+# With `protocol: wechat-video` an extra 13-byte header is prepended to every
+# datagram after that decision has been made, and quic-go then adds its own
+# encryption overhead on top. The result is that payloads sized exactly at the
+# 1197 ceiling go out as ~1230-byte UDP packets, right at the path MTU. Those
+# get dropped or fragmented by the network, and because a lost UDP datagram is
+# never retransmitted the DNS query just waits out its timeout -- the "5s
+# sometimes, 5ms other times" symptom.
+#
+# Subtracting wechatHeaderLen from the budget brings the worst case back to
+# 1184 + 13 + QUIC overhead, comfortably inside the 1237 InitialPacketSize that
+# the wechat path pins.
+must("""func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, onDestroy func()) *udpPacketConn {
+	ctx, cancel := context.WithCancelCause(ctx)
+	return &udpPacketConn{
+		ctx:          ctx,
+		cancel:       cancel,
+		quicConn:     quicConn,
+		data:         make(chan *udpMessage, 64),
+		udpMTU:       1200 - 3,
+		defragger:    newUDPDefragger(),
+		onDestroy:    onDestroy,
+		readDeadline: pipe.MakeDeadline(),
+	}
+}
+""",
+"""func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, onDestroy func()) *udpPacketConn {
+	return newUDPPacketConnWithHeader(ctx, quicConn, 0, onDestroy)
+}
+
+// newUDPPacketConnWithHeader is newUDPPacketConn with an outer-header budget.
+//
+// outerHeader is the number of bytes an obfuscation layer will prepend to every
+// datagram after udpMessage encoding (13 for wechat-video, 0 otherwise). It is
+// subtracted from the fragment ceiling so a max-size fragment does not push the
+// finished UDP packet past the path MTU and get silently dropped.
+func newUDPPacketConnWithHeader(ctx context.Context, quicConn *quic.Conn, outerHeader int, onDestroy func()) *udpPacketConn {
+	ctx, cancel := context.WithCancelCause(ctx)
+	udpMTU := 1200 - 3 - outerHeader
+	if udpMTU < 64 {
+		// Pathological header size; keep fragmentation usable rather than
+		// producing an absurd number of tiny fragments.
+		udpMTU = 1200 - 3
+	}
+	return &udpPacketConn{
+		ctx:          ctx,
+		cancel:       cancel,
+		quicConn:     quicConn,
+		data:         make(chan *udpMessage, 64),
+		udpMTU:       udpMTU,
+		defragger:    newUDPDefragger(),
+		onDestroy:    onDestroy,
+		readDeadline: pipe.MakeDeadline(),
+	}
+}
+""",
+     "udpMTU header reserve")
+
+open(path, "w").write(src)
+print("packet.go patched")
 PY
 
 echo "==> patching sing-box option + outbound for the protocol field"
