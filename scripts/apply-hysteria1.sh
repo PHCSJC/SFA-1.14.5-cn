@@ -51,6 +51,103 @@ echo "==> bumping hysteria v1 protocol version to 4"
 sed -i 's/ProtocolVersion        = 3/ProtocolVersion        = 4/' "$SQ/hysteria/protocol.go"
 grep -n 'ProtocolVersion        =' "$SQ/hysteria/protocol.go"
 
+echo "==> adding UDPSessionID to clientRequest (protocol v4 layout)"
+python3 - "$SQ/hysteria/protocol.go" <<'PY'
+import sys
+
+path = sys.argv[1]
+src = open(path).read()
+
+def must(old, new, tag):
+    global src
+    if old not in src:
+        raise SystemExit("FAIL: anchor not found: " + tag)
+    src = src.replace(old, new, 1)
+
+# The 0-RTT patch bumped the version AND appended a field to clientRequest:
+#
+#	clientRequest {
+#	    UDP          bool
+#	    HostLen      uint16   (implicit, via struct tags upstream)
+#	    Host         string
+#	    Port         uint16
+#	    UDPSessionID uint32   <- appended, so old offsets are unchanged
+#	}
+#
+# Bumping ProtocolVersion alone is not enough: the server parses the request
+# body with the v4 struct, reads 4 bytes past what we send, and either blocks on
+# the stream or mis-parses the payload. The visible symptom is a tunnel that
+# connects and forwards nothing.
+must("""type ClientRequest struct {
+	UDP  bool
+	Host string
+	Port uint16
+}
+""",
+"""type ClientRequest struct {
+	UDP  bool
+	Host string
+	Port uint16
+	// UDPSessionID is set by the client so the first datagram of a session can
+	// be sent without waiting a round trip for the server to assign an id.
+	// Zero keeps the old behaviour (server assigns).
+	UDPSessionID uint32
+}
+""",
+     "ClientRequest struct")
+
+must("""	requestLen += 1 // udp
+	requestLen += 2 // host len
+	requestLen += len(request.Host)
+	requestLen += 2 // port
+""",
+"""	requestLen += 1 // udp
+	requestLen += 2 // host len
+	requestLen += len(request.Host)
+	requestLen += 2 // port
+	requestLen += 4 // udp session id (protocol v4)
+""",
+     "WriteClientRequest length")
+
+must("""		binary.Write(buffer, binary.BigEndian, uint16(len(request.Host))),
+		common.Error(buffer.WriteString(request.Host)),
+		binary.Write(buffer, binary.BigEndian, request.Port),
+		common.Error(buffer.Write(payload)),
+""",
+"""		binary.Write(buffer, binary.BigEndian, uint16(len(request.Host))),
+		common.Error(buffer.WriteString(request.Host)),
+		binary.Write(buffer, binary.BigEndian, request.Port),
+		binary.Write(buffer, binary.BigEndian, request.UDPSessionID),
+		common.Error(buffer.Write(payload)),
+""",
+     "WriteClientRequest body")
+
+# ReadClientRequest is the server-side helper; keep it in sync so the same
+# package can parse what WriteClientRequest produces.
+must("""	err = binary.Read(stream, binary.BigEndian, &clientRequest.Port)
+	if err != nil {
+		return nil, err
+	}
+	return &clientRequest, nil
+}
+""",
+"""	err = binary.Read(stream, binary.BigEndian, &clientRequest.Port)
+	if err != nil {
+		return nil, err
+	}
+	err = binary.Read(stream, binary.BigEndian, &clientRequest.UDPSessionID)
+	if err != nil {
+		return nil, err
+	}
+	return &clientRequest, nil
+}
+""",
+     "ReadClientRequest body")
+
+open(path, "w").write(src)
+print("protocol.go patched")
+PY
+
 echo "==> wiring protocol selection into hysteria client"
 python3 - "$SQ/hysteria/client.go" <<'PY'
 import sys
@@ -128,6 +225,79 @@ must("""	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 	}
 """,
      "wechat MTU reserve")
+
+# UDP session id: allocate it locally and send it inside the request instead of
+# waiting one RTT for the server to hand one back. This is the client half of
+# the server-side 0-RTT patch, which reads clientRequest.UDPSessionID whenever
+# it is non-zero and only falls back to a server-assigned id when it is 0.
+must("""	buffer := WriteClientRequest(ClientRequest{
+		UDP:  true,
+		Host: destination.AddrString(),
+		Port: destination.Port,
+	}, nil)
+""",
+"""	buffer := WriteClientRequest(ClientRequest{
+		UDP:          true,
+		Host:         destination.AddrString(),
+		Port:         destination.Port,
+		UDPSessionID: c.nextUDPSessionID(),
+	}, nil)
+""",
+     "UDP request session id")
+
+# Random start, then ++ per session, exactly like the patched hysteria client
+# (id := atomic.AddUint32(&c.nextUDPSessionID, 1)). Starting from a random base
+# keeps ids from colliding with a previous run against the same server.
+must("""type Client struct {
+	ctx           context.Context
+""",
+"""type Client struct {
+	ctx           context.Context
+	udpSessionSeq atomic.Uint32
+""",
+     "Client session counter field")
+
+# The counter needs math/rand for the random starting value. client.go already
+# imports "sync/atomic" for closeIdle, so only the rand import is new.
+must("""	"runtime"
+""",
+"""	"math/rand"
+	"runtime"
+""",
+     "rand import")
+
+must("""	return &Client{
+		ctx:           options.Context,
+""",
+"""	client := &Client{
+		ctx:           options.Context,
+""",
+     "NewClient literal start")
+
+# Close the literal change and seed the counter before returning.
+must("""		udpDisabled:   options.UDPDisabled,
+	}, nil
+}
+""",
+"""		udpDisabled:   options.UDPDisabled,
+	}
+	if seed := rand.Uint32(); seed != 0 {
+		client.udpSessionSeq.Store(seed)
+	}
+	return client, nil
+}
+
+// nextUDPSessionID hands out the id carried in each new UDP session request.
+func (c *Client) nextUDPSessionID() uint32 {
+	id := c.udpSessionSeq.Add(1)
+	if id == 0 {
+		// 0 means "server assigns it" in the patched protocol; skip it.
+		id = c.udpSessionSeq.Add(1)
+	}
+	return id
+}
+""",
+     "NewClient return + helper")
 
 open(path, "w").write(src)
 print("client.go patched")
