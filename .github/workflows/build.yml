@@ -1,15 +1,9 @@
 name: Build SFA-1.14.5-cn
 
-# Builds sing-box's libbox for Android from a pinned upstream tag, applies the
-# hysteria v1 定制版 support patch (wechat-video obfs + protocol v4), drops the
-# resulting AARs into the SFA tree, then assembles a debug-signed APK.
-#
-# The two stages are deliberately separate: libbox is the slow part (gomobile
-# cross-compiles the whole core twice, once for arm64 and once for the legacy
-# 32-bit targets), while the Gradle stage is a few minutes. Splitting them
-# keeps a Gradle failure from throwing away a finished libbox build.
+# Minimal build: hysteria v1 定制版 (wechat-video obfs + protocol v4) and
+# hysteria v2 only. See scripts/build-libbox.sh for why the tag set is just
+# `with_gvisor,with_quic`.
 
-# The default GITHUB_TOKEN is read-only; creating a release needs write.
 permissions:
   contents: write
 
@@ -42,9 +36,8 @@ jobs:
   libbox:
     name: Build libbox (${{ github.event.inputs.sing_box_ref || 'v1.14.5' }})
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
-      # This repo is only checked out for scripts/, hence the separate path.
       - name: Checkout build scripts
         uses: actions/checkout@v4
         with:
@@ -71,14 +64,13 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
 
       # The runner image already ships an Android SDK at ANDROID_SDK_ROOT.
-      # Do not use android-actions/setup-android here: it tries to install the
-      # legacy "tools" package, which no longer exists, and fails the job.
+      # Do not use android-actions/setup-android: it installs the legacy
+      # "tools" package, which no longer exists, and fails the job.
       - name: Install NDK
         run: |
-          echo "SDK: $ANDROID_SDK_ROOT"
-          ls $ANDROID_SDK_ROOT
-          yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
-          $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager "ndk;27.2.12479018" > /dev/null
+          SDKM=$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager
+          yes | $SDKM --licenses > /dev/null 2>&1 || true
+          $SDKM "ndk;27.2.12479018" > /dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Install gomobile
@@ -92,10 +84,11 @@ jobs:
 
       # hysteria v1 定制版 support. Two independent gaps are closed here:
       #   1. `protocol: wechat-video` — sing-quic has no WeChat video obfs at
-      #      all; a server using it never answers a plain QUIC handshake.
-      #   2. protocol version 4 — the target server runs the patched v1.3.5
-      #      (UDP 0-RTT) which bumped version 3 -> 4 and added UDPSessionID.
-      # Both must be applied or the connection still fails.
+      #      all; a server using it never answers a plain QUIC handshake, the
+      #      client just logs `timeout: no recent network activity`.
+      #   2. protocol version 4 — the target server runs patched v1.3.5
+      #      (UDP 0-RTT), which bumped 3 -> 4 and added UDPSessionID.
+      # Both are required; fixing one leaves the other failing.
       - name: Apply hysteria v1 custom support
         run: |
           SQ_VER="$(cd sing-box && go list -m -f '{{.Version}}' github.com/sagernet/sing-quic)"
@@ -104,17 +97,14 @@ jobs:
           cp -a "$(go env GOMODCACHE)/github.com/sagernet/sing-quic@${SQ_VER}/." sing-quic/
           chmod -R u+w sing-quic
           SING_BOX_DIR="$PWD/sing-box" bash "$GITHUB_WORKSPACE/build/scripts/apply-hysteria1.sh" "$PWD/sing-quic"
+          sed -i "\|replace github.com/sagernet/sing-quic|d" sing-box/go.mod
+          echo "replace github.com/sagernet/sing-quic => $GITHUB_WORKSPACE/sing-quic" >> sing-box/go.mod
           cd sing-box
-          grep -q 'hy1work\|sing-quic =>' go.mod || \
-            echo "replace github.com/sagernet/sing-quic => $GITHUB_WORKSPACE/sing-quic" >> go.mod
-          go build ./protocol/hysteria/...
+          go build -tags with_gvisor,with_quic ./protocol/hysteria/...
           echo "hysteria v1 custom build OK"
 
       - name: Build libbox
         run: |
-          # Not `go run ./cmd/internal/build_libbox`: that enables
-          # with_naive_outbound, whose cronet static libs fail to link with
-          # the runner's lld. See scripts/build-libbox.sh for the details.
           cd sing-box
           GOFLAGS=-mod=mod bash "$GITHUB_WORKSPACE/build/scripts/build-libbox.sh" "$SING_BOX_REF"
 
@@ -138,14 +128,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      # This repo supplies scripts/ and overlay/; the SFA tree is separate.
       - name: Checkout build scripts
         uses: actions/checkout@v4
         with:
           path: build
 
-      # checkout@v4 only resolves branches and tags, not bare commit SHAs, so
-      # the branch is fetched and then reset to the pinned commit.
+      # checkout@v4 resolves branches and tags, not bare commit SHAs, so fetch
+      # the branch and reset to the pinned commit.
       - name: Checkout SFA
         uses: actions/checkout@v4
         with:
@@ -227,8 +216,8 @@ jobs:
           body: |
             sing-box `${{ env.SING_BOX_REF }}` + SFA `${{ env.SFA_REF }}`
 
-            Includes hysteria v1 定制版 support: `protocol: wechat-video` obfs
-            and the patched protocol version 4 (UDP 0-RTT).
+            Minimal build: hysteria v1 定制版 (`wechat-video` obfs + protocol v4)
+            and hysteria v2 only. Tags: `with_gvisor,with_quic`.
 
             Built from commit ${{ github.sha }}.
           files: ${{ steps.find_apk.outputs.apk }}
