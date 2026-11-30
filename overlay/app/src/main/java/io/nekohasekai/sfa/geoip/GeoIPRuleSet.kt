@@ -70,8 +70,22 @@ class RuleSetStore(
     /** sing-box binary rule-set magic: "SRS". */
     private val srsMagic = byteArrayOf(0x53, 0x52, 0x53)
 
+    /**
+     * Where the rule-set files live.
+     *
+     * This must be libbox's *working directory*, not the app's internal
+     * `filesDir`, because a profile now references the rule-sets by bare file
+     * name (`"path": "gfwlist.srs"`) and sing-box resolves a relative path as
+     * `filemanager.BasePath(ctx, path)`, whose base is `sWorkingPath` —
+     * which SFA sets to `getExternalFilesDir(null)` in `Application`.
+     *
+     * Measured: the app already writes `cache.db`, `CrashReport-Application.log`
+     * and `PlatformMetadata-Application.json` into that same directory, so it is
+     * writable and reachable by the core without any extra permission.
+     */
     val directory: File
-        get() = File(Application.application.filesDir, Path.RULESET_DIR)
+        get() = Application.application.getExternalFilesDir(null)
+            ?: Application.application.filesDir
 
     val file: File
         get() = File(directory, fileName)
@@ -90,6 +104,17 @@ class RuleSetStore(
     fun setUpdateIntervalHours(hours: Int) = setIntervalHours(hours)
 
     /**
+     * Where older builds kept the rule-sets: `filesDir/rules/`.
+     *
+     * That location cannot be used any more, because a relative `path` in a
+     * profile resolves against libbox's working directory, not `filesDir`. The
+     * file is migrated on first run so an already-updated rule-set is not
+     * replaced by the older copy bundled in the APK.
+     */
+    private val legacyDirectory: File
+        get() = File(Application.application.filesDir, "rules")
+
+    /**
      * Extracts the bundled asset when no usable rule-set is present yet.
      * Safe to call on every service start: it is a no-op once the file exists.
      */
@@ -98,6 +123,20 @@ class RuleSetStore(
         if (target.isFile && target.length() > 0) return@withContext target
 
         directory.mkdirs()
+
+        // Migrate from filesDir/rules before falling back to the bundled asset,
+        // so a rule-set the user already refreshed is not silently downgraded.
+        val legacy = File(legacyDirectory, fileName)
+        if (legacy.isFile && legacy.length() > 0 && looksLikeSrs(legacy)) {
+            runCatching {
+                legacy.copyTo(target, overwrite = true)
+                legacy.delete()
+            }
+        }
+        if (target.isFile && target.length() > 0 && looksLikeSrs(target)) {
+            return@withContext target
+        }
+
         val tmp = File(directory, "$fileName.tmp")
         try {
             Application.application.assets.open(assetName).use { input ->
