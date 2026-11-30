@@ -31,9 +31,9 @@ edit(
     const val SETTINGS_DATABASE_PATH = "settings.db"
     const val PROFILES_DATABASE_PATH = "profiles.db"
 
-    // Rule-sets bundled in the APK, extracted to files/rules on first use so a
-    // profile can reference them with `"type": "local"` and a plain path.
-    const val RULESET_DIR = "rules"
+    // Rule-sets bundled in the APK. They live directly in libbox's working
+    // directory (getExternalFilesDir) so a profile can reference them by bare
+    // file name and stay portable across reinstalls and devices.
     const val GEOIP_RULESET_FILE = "geoip-cn.srs"
     const val GEOIP_RULESET_ASSET = "geoip-cn.srs"
     const val GFW_RULESET_FILE = "gfwlist.srs"
