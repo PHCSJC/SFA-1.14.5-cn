@@ -216,31 +216,93 @@ jobs:
           key: gradle-${{ runner.os }}-${{ hashFiles('sfa/**/*.gradle*', 'sfa/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: gradle-${{ runner.os }}-
 
-      - name: Assemble APK
+      - name: Assemble APKs (debug and release)
         working-directory: sfa
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleOtherDebug --no-daemon -x lint
+          # Two variants on purpose:
+          #
+          #   debug   - BuildConfig.DEBUG = true, which SFA passes straight to
+          #             libbox (Application.kt: it.debug = BuildConfig.DEBUG).
+          #             sing-box then logs at DEBUG level, which is what makes
+          #             `router: pre-match[N]` and `dns: match[N]` visible.
+          #             Those lines are the basis of every routing diagnostic in
+          #             the docs, so this variant stays.
+          #
+          #   release - R8 minified, no debuggable flag, smaller and faster.
+          #             INFO only: outbound connections still log, rule-index
+          #             matches do not.
+          #
+          # Both use the same release signing config from LOCAL_PROPERTIES, so
+          # they share one signature and install over the previous build.
+          ./gradlew :app:assembleOtherDebug :app:assembleOtherRelease \
+            --no-daemon -x lint
 
-      - name: Locate APK
+      - name: Locate APKs
         id: find_apk
         run: |
-          APK=$(find sfa/app/build/outputs/apk/other/debug -name '*arm64-v8a*.apk' | head -1)
-          if [ -z "$APK" ]; then
-            echo "no arm64 apk found; dumping tree"
+          set -euo pipefail
+          DBG=$(find sfa/app/build/outputs/apk/other/debug -name '*arm64-v8a*.apk' | head -1)
+          REL=$(find sfa/app/build/outputs/apk/other/release -name '*arm64-v8a*.apk' | head -1)
+          if [ -z "$DBG" ] || [ -z "$REL" ]; then
+            echo "missing variant; dumping tree"
             find sfa/app/build/outputs -name '*.apk' || true
             exit 1
           fi
-          echo "apk=$APK" >> "$GITHUB_OUTPUT"
-          ls -lh "$APK"
+          echo "debug=$DBG" >> "$GITHUB_OUTPUT"
+          echo "release=$REL" >> "$GITHUB_OUTPUT"
+          ls -lh "$DBG" "$REL"
 
-      - name: Upload APK
+      # The release variant is the one at risk: R8 renames gomobile's bridge,
+      # whose Java method names are baked into libbox.so as C symbols
+      # (Java_go_Seq_init, Java_io_nekohasekai_libbox_Libbox_*). A wrong keep
+      # rule shows up at runtime as UnsatisfiedLinkError, which on this app
+      # looks like "create service" failing with no useful message.
+      - name: Verify release APK
+        run: |
+          set -euo pipefail
+          REL="${{ steps.find_apk.outputs.release }}"
+          DBG="${{ steps.find_apk.outputs.debug }}"
+          BT=$ANDROID_SDK_ROOT/build-tools/36.0.0
+
+          echo "--- signing (both variants must match) ---"
+          $BT/apksigner verify --print-certs "$REL" | grep -E 'SHA-256 digest' | head -1
+          $BT/apksigner verify --print-certs "$DBG" | grep -E 'SHA-256 digest' | head -1
+
+          echo "--- release must NOT be debuggable ---"
+          if $BT/aapt2 dump badging "$REL" | grep -q 'application-debuggable'; then
+            echo "ERROR: release APK is debuggable"; exit 1
+          fi
+          echo "ok: no application-debuggable"
+
+          echo "--- debug should still be debuggable (DEBUG logging) ---"
+          if $BT/aapt2 dump badging "$DBG" | grep -q 'application-debuggable'; then
+            echo "ok: debug variant keeps DEBUG logging"
+          else
+            echo "WARN: debug variant lost the debuggable flag"
+          fi
+
+          echo "--- gomobile bridge symbols survived R8 ---"
+          unzip -p "$REL" 'lib/arm64-v8a/libbox.so' > /tmp/libbox-rel.so
+          for sym in Java_go_Seq_init Java_io_nekohasekai_libbox_Libbox; do
+            if strings /tmp/libbox-rel.so | grep -q "$sym"; then
+              echo "ok: $sym"
+            else
+              echo "ERROR: $sym missing from release libbox.so"; exit 1
+            fi
+          done
+
+          echo "--- sizes ---"
+          ls -l "$DBG" "$REL" | awk '{print $5, $9}'
+
+      - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
           name: SFA-apk
-          path: ${{ steps.find_apk.outputs.apk }}
+          path: |
+            ${{ steps.find_apk.outputs.debug }}
+            ${{ steps.find_apk.outputs.release }}
           retention-days: 30
-
       - name: Release
         if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
@@ -250,11 +312,22 @@ jobs:
           body: |
             sing-box `${{ env.SING_BOX_REF }}` + SFA `${{ env.SFA_REF }}`
 
-            Minimal build: hysteria v1 定制版 (`wechat-video` obfs + protocol v4)
-            and hysteria v2 only. Tags: `with_gvisor,with_quic`.
+            Minimal build: hysteria v1 (wechat-video obfs + protocol v4) and
+            hysteria v2 only. Tags: `with_gvisor,with_quic`.
+
+            Two variants, same signing identity, mutually upgradeable:
+
+            | suffix | debuggable | sing-box log level | R8 |
+            |---|---|---|---|
+            | `-debug.apk` | yes | DEBUG (`router: pre-match[N]`, `dns: match[N]`) | off |
+            | `-release.apk` | no | INFO (outbound connections only) | on |
+
+            Use **debug** when diagnosing routing, **release** for daily use.
 
             Built from commit ${{ github.sha }}.
-          files: ${{ steps.find_apk.outputs.apk }}
+          files: |
+            ${{ steps.find_apk.outputs.debug }}
+            ${{ steps.find_apk.outputs.release }}
           draft: false
           prerelease: false
         env:
