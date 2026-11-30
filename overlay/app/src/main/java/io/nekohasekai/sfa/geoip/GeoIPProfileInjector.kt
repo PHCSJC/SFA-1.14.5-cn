@@ -4,78 +4,96 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Rewrites a sing-box profile so that the `geoip-cn` rule-set resolves to the
- * app-managed local file instead of a remote URL or an inline list.
+ * Rewrites a sing-box profile so its bundled rule-sets resolve to the
+ * app-managed local files instead of a remote URL or an inline list.
  *
- * Why this exists
- * ---------------
- * A profile can reference `geoip-cn` in three ways:
+ * Two rule-sets are handled
+ * -------------------------
+ * `geoip-cn` - China IPv4 ranges. Referenced *after* the `resolve` action, so
+ *              the match is against the resolved address.
+ * `gfwlist`  - blocked domains. Referenced *before* the `resolve` action, so
+ *              the match is against the request's own hostname and those names
+ *              never get resolved locally at all.
  *
- *   1. `type: inline` with a few thousand `ip_cidr` entries baked into the
- *      profile JSON. Works offline but the data goes stale and bloats the file.
+ * Why local files at all
+ * ----------------------
+ * A profile can reference either rule-set in three ways:
+ *
+ *   1. `type: inline` with thousands of entries baked into the profile JSON.
+ *      Works offline but the data goes stale and bloats the file - the
+ *      `geoip-cn` inline list alone was 356 KB of a 356 KB profile.
  *   2. `type: remote` pointing at a URL. Fresh, but a failed first download
  *      makes sing-box abort *after* the tun device is already up, which
  *      blackholes every packet until the service is stopped by hand.
  *   3. `type: local` pointing at a file on disk.
  *
- * This class turns (1) and (2) into (3), pointing at the file managed by
- * [GeoIPRuleSet]. That gives us:
+ * This class turns (1) and (2) into (3), pointing at the files managed by
+ * [GeoIPRuleSet] and [GfwListRuleSet]. That gives us:
  *
- *   - no network dependency at start-up (the file is extracted from the APK),
+ *   - no network dependency at start-up (the files are extracted from the APK),
  *   - no tun blackhole when the network is down,
  *   - a single place to refresh the data (the updater), independent of profiles.
  *
- * Profiles that do not mention `geoip-cn` are returned unchanged.
+ * Profiles that mention neither tag are returned unchanged apart from the
+ * normalisations below.
  */
 object GeoIPProfileInjector {
 
     const val RULE_SET_TAG = "geoip-cn"
 
-    /** Tag used when a profile references the list under another name. */
-    private val ALIASES = setOf("geoip-cn", "geoip_cn", "cn-ip", "cn_ip", "china-ip")
+    /** Tags a profile may use for the China-IP list. */
+    private val GEOIP_ALIASES = setOf("geoip-cn", "geoip_cn", "cn-ip", "cn_ip", "china-ip")
+
+    /** Tags a profile may use for the blocked-domain list. */
+    private val GFW_ALIASES = setOf("gfwlist", "gfw-list", "gfw_list", "blocked-domain", "blocked_domain")
 
     /**
-     * Normalises a profile and, when it references a China-IP list, points that
-     * list at the app-managed local file.
+     * Normalises a profile and, when it references a bundled rule-set, points
+     * that rule-set at the app-managed local file.
      *
-     * Two kinds of work happen here, and they deliberately have different
-     * gates. This distinction matters because a profile without any China-IP
-     * list is still fully affected by the two normalisations below.
+     * Three kinds of work happen here, and they deliberately have different
+     * gates. This distinction matters because a profile without either
+     * rule-set is still fully affected by the normalisations below.
      *
-     * 1. `normalizeSniffRule` / `normalizeTunStack` - normalization always runs.
+     * 1. `normalizeSniffRule` / `normalizeTunStack` / `breakResolverLoop` -
+     *    normalization always runs.
      *
      *    These fix behaviours that break the profile regardless of what the
      *    user wrote: an unbounded `sniff` stalls every TCP connection in
      *    pre-match, and `stack: system` drops every outbound once the app is
-     *    excluded from the VPN. Both were previously gated behind the
-     *    `mentionsChinaIp` check, so a profile that simply did not mention
-     *    `geoip-cn` skipped them entirely and stayed broken.
+     *    excluded from the VPN. Both were previously gated behind a
+     *    "mentions geoip-cn" check, so a profile that simply did not mention it
+     *    skipped them entirely and stayed broken.
      *
-     * 2. The rule-set rewrite - only when a China-IP list is present.
+     * 2. The rule-set rewrite - only when the corresponding list is present.
      *
      *    There is nothing to rewrite otherwise, and returning the original
-     *    string keeps a profile that never used the list byte-identical.
+     *    string keeps a profile that never used either list byte-identical.
      *
      * A profile that fails to parse is returned verbatim: a config the user
      * could previously load must keep loading.
      */
-    fun inject(profileJson: String, localPath: String): String {
+    fun inject(profileJson: String, geoipPath: String, gfwPath: String): String {
         return runCatching {
             val root = JSONObject(profileJson)
             val route = root.optJSONObject("route") ?: return profileJson
 
-            // normalization always runs, see the note above
             val sniffChanged = normalizeSniffRule(route)
             val stackChanged = normalizeTunStack(root)
             val resolverChanged = breakResolverLoop(root, route)
 
-            val rewriteChanged = if (localPath.isEmpty()) {
+            val geoipChanged = if (geoipPath.isEmpty()) {
                 false
             } else {
-                rewriteChinaIpRuleSets(route, localPath)
+                rewriteRuleSets(route, GEOIP_ALIASES, geoipPath)
+            }
+            val gfwChanged = if (gfwPath.isEmpty()) {
+                false
+            } else {
+                rewriteRuleSets(route, GFW_ALIASES, gfwPath)
             }
 
-            if (!sniffChanged && !stackChanged && !resolverChanged && !rewriteChanged) {
+            if (!sniffChanged && !stackChanged && !resolverChanged && !geoipChanged && !gfwChanged) {
                 return profileJson
             }
             root.put("route", route)
@@ -84,19 +102,19 @@ object GeoIPProfileInjector {
     }
 
     /**
-     * Points every China-IP rule-set at [localPath].
+     * Points every rule-set whose tag is in [aliases] at [localPath].
      *
      * Returns true when at least one entry was rewritten, so the caller knows
      * whether the serialised profile differs from the input.
      */
-    private fun rewriteChinaIpRuleSets(route: JSONObject, localPath: String): Boolean {
+    private fun rewriteRuleSets(route: JSONObject, aliases: Set<String>, localPath: String): Boolean {
         val ruleSets = route.optJSONArray("rule_set") ?: return false
         var changed = false
         val rewritten = JSONArray()
         for (i in 0 until ruleSets.length()) {
             val entry = ruleSets.optJSONObject(i) ?: continue
             val tag = entry.optString("tag")
-            if (tag !in ALIASES) {
+            if (tag !in aliases) {
                 rewritten.put(entry)
                 continue
             }
@@ -204,7 +222,6 @@ object GeoIPProfileInjector {
      * value that produces the stall. Any other explicit stack is left alone.
      */
     private fun normalizeTunStack(root: JSONObject): Boolean {
-        // systemStackIsUnsafe
         val inbounds = root.optJSONArray("inbounds") ?: return false
         var changed = false
         for (i in 0 until inbounds.length()) {
@@ -269,7 +286,7 @@ object GeoIPProfileInjector {
         return changed
     }
 
-    /** True when the profile already points `geoip-cn` at [localPath]. */
+    /** True when the profile already points a bundled rule-set at its local file. */
     fun alreadyLocal(profileJson: String, localPath: String): Boolean =
         profileJson.contains("\"type\":\"local\"") && profileJson.contains(localPath)
 }
