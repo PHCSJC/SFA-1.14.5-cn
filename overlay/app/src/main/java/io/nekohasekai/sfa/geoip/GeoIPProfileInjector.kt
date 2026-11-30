@@ -35,47 +35,77 @@ object GeoIPProfileInjector {
     private val ALIASES = setOf("geoip-cn", "geoip_cn", "cn-ip", "cn_ip", "china-ip")
 
     /**
-     * Returns [profileJson] with every China-IP rule-set switched to the local
-     * file. When nothing matches, the original string is returned untouched.
+     * Normalises a profile and, when it references a China-IP list, points that
+     * list at the app-managed local file.
      *
-     * The rewrite is deliberately conservative: if the JSON cannot be parsed
-     * or has no matching rule-set, the caller's config is used verbatim so a
-     * profile that worked before keeps working.
+     * Two kinds of work happen here, and they deliberately have different
+     * gates. This distinction matters because a profile without any China-IP
+     * list is still fully affected by the two normalisations below.
+     *
+     * 1. `normalizeSniffRule` / `normalizeTunStack` - normalization always runs.
+     *
+     *    These fix behaviours that break the profile regardless of what the
+     *    user wrote: an unbounded `sniff` stalls every TCP connection in
+     *    pre-match, and `stack: system` drops every outbound once the app is
+     *    excluded from the VPN. Both were previously gated behind the
+     *    `mentionsChinaIp` check, so a profile that simply did not mention
+     *    `geoip-cn` skipped them entirely and stayed broken.
+     *
+     * 2. The rule-set rewrite - only when a China-IP list is present.
+     *
+     *    There is nothing to rewrite otherwise, and returning the original
+     *    string keeps a profile that never used the list byte-identical.
+     *
+     * A profile that fails to parse is returned verbatim: a config the user
+     * could previously load must keep loading.
      */
     fun inject(profileJson: String, localPath: String): String {
-        if (localPath.isEmpty()) return profileJson
-        if (!mentionsChinaIp(profileJson)) return profileJson
-
         return runCatching {
             val root = JSONObject(profileJson)
             val route = root.optJSONObject("route") ?: return profileJson
 
-            // A bare `{"action":"sniff"}` blocks the whole rule chain until the
-            // sniffing reader gives up, which on a busy device means every
-            // connection sits in pre-match and never reaches an outbound.
-            // Bound it and restrict it so the remaining rules always run.
-            normalizeSniffRule(route)
-            normalizeTunStack(root)
-            val ruleSets = route.optJSONArray("rule_set") ?: return profileJson
+            // normalization always runs, see the note above
+            val sniffChanged = normalizeSniffRule(route)
+            val stackChanged = normalizeTunStack(root)
 
-            var changed = false
-            val rewritten = JSONArray()
-            for (i in 0 until ruleSets.length()) {
-                val entry = ruleSets.optJSONObject(i) ?: continue
-                val tag = entry.optString("tag")
-                if (tag !in ALIASES) {
-                    rewritten.put(entry)
-                    continue
-                }
-                rewritten.put(localRuleSet(tag, localPath))
-                changed = true
+            val rewriteChanged = if (localPath.isEmpty()) {
+                false
+            } else {
+                rewriteChinaIpRuleSets(route, localPath)
             }
-            if (!changed) return profileJson
 
-            route.put("rule_set", rewritten)
+            if (!sniffChanged && !stackChanged && !rewriteChanged) {
+                return profileJson
+            }
             root.put("route", route)
             root.toString()
         }.getOrDefault(profileJson)
+    }
+
+    /**
+     * Points every China-IP rule-set at [localPath].
+     *
+     * Returns true when at least one entry was rewritten, so the caller knows
+     * whether the serialised profile differs from the input.
+     */
+    private fun rewriteChinaIpRuleSets(route: JSONObject, localPath: String): Boolean {
+        val ruleSets = route.optJSONArray("rule_set") ?: return false
+        var changed = false
+        val rewritten = JSONArray()
+        for (i in 0 until ruleSets.length()) {
+            val entry = ruleSets.optJSONObject(i) ?: continue
+            val tag = entry.optString("tag")
+            if (tag !in ALIASES) {
+                rewritten.put(entry)
+                continue
+            }
+            rewritten.put(localRuleSet(tag, localPath))
+            changed = true
+        }
+        if (changed) {
+            route.put("rule_set", rewritten)
+        }
+        return changed
     }
 
     /**
@@ -101,9 +131,10 @@ object GeoIPProfileInjector {
      * `system` is treated as unsafe and rewritten, because it is the exact
      * value that produces the stall. Any other explicit stack is left alone.
      */
-    private fun normalizeTunStack(root: JSONObject) {
+    private fun normalizeTunStack(root: JSONObject): Boolean {
         // systemStackIsUnsafe
-        val inbounds = root.optJSONArray("inbounds") ?: return
+        val inbounds = root.optJSONArray("inbounds") ?: return false
+        var changed = false
         for (i in 0 until inbounds.length()) {
             val inbound = inbounds.optJSONObject(i) ?: continue
             if (inbound.optString("type") != "tun") continue
@@ -111,8 +142,12 @@ object GeoIPProfileInjector {
             if (current.isNotEmpty() && current != "system") continue
             inbound.put("stack", "gvisor")
             inbounds.put(i, inbound)
+            changed = true
         }
-        root.put("inbounds", inbounds)
+        if (changed) {
+            root.put("inbounds", inbounds)
+        }
+        return changed
     }
 
     private fun localRuleSet(tag: String, localPath: String) = JSONObject().apply {
@@ -121,16 +156,6 @@ object GeoIPProfileInjector {
         put("format", "binary")
         put("path", localPath)
     }
-
-    /**
-     * Cheap pre-check so we do not parse every profile on every start.
-     * Matches the aliases and the literal `geoip-cn` string anywhere in the
-     * document, which is enough to avoid false negatives.
-     */
-    private fun mentionsChinaIp(json: String): Boolean =
-        json.contains("geoip-cn") || json.contains("geoip_cn") ||
-            json.contains("\"cn-ip\"") || json.contains("\"cn_ip\"") ||
-            json.contains("\"china-ip\"")
 
     /**
      * Restricts `sniff` to DNS so it cannot stall the rule chain.
@@ -154,8 +179,9 @@ object GeoIPProfileInjector {
      * `port`/`port_range`, it is left alone: the author asked for something
      * specific.
      */
-    private fun normalizeSniffRule(route: JSONObject) {
-        val rules = route.optJSONArray("rules") ?: return
+    private fun normalizeSniffRule(route: JSONObject): Boolean {
+        val rules = route.optJSONArray("rules") ?: return false
+        var changed = false
         for (i in 0 until rules.length()) {
             val rule = rules.optJSONObject(i) ?: continue
             if (rule.optString("action") != "sniff") continue
@@ -163,8 +189,12 @@ object GeoIPProfileInjector {
             rule.put("port", 53)
             if (!rule.has("timeout")) rule.put("timeout", "300ms")
             rules.put(i, rule)
+            changed = true
         }
-        route.put("rules", rules)
+        if (changed) {
+            route.put("rules", rules)
+        }
+        return changed
     }
 
     /** True when the profile already points `geoip-cn` at [localPath]. */
