@@ -10,38 +10,73 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Manages the bundled China-IP rule-set used by sing-box `geoip-cn`.
+ * A rule-set that ships inside the APK and can be refreshed from upstream.
  *
- * The rule-set ships inside the APK (assets/geoip-cn.srs) so a fresh install
- * always has working data without any network access. It is extracted to the
- * app's private files directory on first use, and can be refreshed either
- * manually or on a schedule from the upstream release.
+ * Two instances exist, created at the bottom of this file:
  *
- * Design notes:
+ *   [GeoIPRuleSet]   `geoip-cn.srs` - China IPv4 ranges, built by
+ *                    PHCSJC/sing-geoip-cn from five public sources.
+ *   [GfwListRuleSet] `gfwlist.srs`  - blocked domains, built by
+ *                    PHCSJC/sing-gfwlist from gfwlist's AutoProxy rules.
+ *
+ * They are the same kind of object from the app's point of view, so all the
+ * extract / download / validate / schedule logic lives here once. Only the
+ * file name, asset name, upstream URL and the settings rows differ, and those
+ * are supplied per instance.
+ *
+ * Design notes that apply to both
+ * -------------------------------
  *  - The bundled asset is the *fallback*. A failed download never deletes the
  *    existing file, so the previously working rule-set stays in place.
  *  - Extraction and download both write to a temporary file and rename it into
  *    position, so a crash mid-write cannot leave a truncated .srs behind.
  *  - A .srs file is only accepted when it starts with the sing-box SRS magic
  *    bytes; an HTML error page or a redirect body is rejected.
+ *  - The file lives in the app's private `files/rules` directory, so a profile
+ *    can reference it as `{"type":"local","path":".../rules/<name>.srs"}`.
  */
-object GeoIPRuleSet {
-
-    const val DEFAULT_URL =
-        "https://raw.githubusercontent.com/PHCSJC/sing-geoip-cn/main/dist/geoip-cn.srs"
+class RuleSetStore(
+    /** Human-readable name, used by the settings screen. */
+    val displayName: String,
+    /** File name inside `files/rules`, e.g. `gfwlist.srs`. */
+    val fileName: String,
+    /** Asset name inside the APK, usually identical to [fileName]. */
+    val assetName: String,
+    /** Upstream URL used when the caller passes no override. */
+    val defaultUrl: String,
+    private val autoUpdate: () -> Boolean,
+    private val intervalHours: () -> Int,
+    private val lastUpdate: () -> Long,
+    private val lastVersion: () -> String,
+    private val lastError: () -> String,
+    private val setAutoUpdate: (Boolean) -> Unit,
+    private val setIntervalHours: (Int) -> Unit,
+    private val setLastUpdate: (Long) -> Unit,
+    private val setLastVersion: (String) -> Unit,
+    private val setLastError: (String) -> Unit,
+) {
 
     /** sing-box binary rule-set magic: "SRS". */
-    private val SRS_MAGIC = byteArrayOf(0x53, 0x52, 0x53)
+    private val srsMagic = byteArrayOf(0x53, 0x52, 0x53)
 
     val directory: File
-        get() = File(Application.application.filesDir, Path.GEOIP_RULESET_DIR)
+        get() = File(Application.application.filesDir, Path.RULESET_DIR)
 
     val file: File
-        get() = File(directory, Path.GEOIP_RULESET_FILE)
+        get() = File(directory, fileName)
 
     fun exists(): Boolean = file.isFile && file.length() > 0
 
     fun size(): Long = if (exists()) file.length() else 0L
+
+    val autoUpdateEnabled: Boolean get() = autoUpdate()
+    val updateIntervalHours: Int get() = intervalHours()
+    val lastUpdateValue: Long get() = lastUpdate()
+    val lastVersionValue: String get() = lastVersion()
+    val lastErrorValue: String get() = lastError()
+
+    fun setAutoUpdateEnabled(enabled: Boolean) = setAutoUpdate(enabled)
+    fun setUpdateIntervalHours(hours: Int) = setIntervalHours(hours)
 
     /**
      * Extracts the bundled asset when no usable rule-set is present yet.
@@ -52,22 +87,22 @@ object GeoIPRuleSet {
         if (target.isFile && target.length() > 0) return@withContext target
 
         directory.mkdirs()
-        val tmp = File(directory, "${Path.GEOIP_RULESET_FILE}.tmp")
+        val tmp = File(directory, "$fileName.tmp")
         try {
-            Application.application.assets.open(Path.GEOIP_RULESET_ASSET).use { input ->
+            Application.application.assets.open(assetName).use { input ->
                 tmp.outputStream().use { output -> input.copyTo(output) }
             }
             if (!looksLikeSrs(tmp)) {
-                error("bundled rule-set is not a valid srs file")
+                error("bundled $fileName is not a valid srs file")
             }
             if (!tmp.renameTo(target)) {
                 tmp.copyTo(target, overwrite = true)
                 tmp.delete()
             }
-            Settings.geoipLastError = ""
+            setLastError("")
         } catch (e: Exception) {
             tmp.delete()
-            Settings.geoipLastError = "extract: ${e.message}"
+            setLastError("extract: ${e.message}")
             throw e
         }
         target
@@ -77,18 +112,18 @@ object GeoIPRuleSet {
      * Downloads the latest rule-set.
      *
      * On any failure the existing file is left untouched and the error is
-     * recorded, so callers can keep running on the previous data.
+     * recorded, so callers keep running on the previous data.
      */
-    suspend fun update(url: String = DEFAULT_URL): Result<Long> = withContext(Dispatchers.IO) {
+    suspend fun update(url: String = defaultUrl): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             directory.mkdirs()
-            val tmp = File(directory, "${Path.GEOIP_RULESET_FILE}.download")
+            val tmp = File(directory, "$fileName.download")
 
             val connection = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 20_000
                 readTimeout = 60_000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "SFA-geoip-updater")
+                setRequestProperty("User-Agent", "SFA-ruleset-updater")
                 setRequestProperty("Accept", "application/octet-stream")
             }
 
@@ -115,12 +150,12 @@ object GeoIPRuleSet {
                 tmp.delete()
             }
 
-            Settings.geoipLastUpdate = System.currentTimeMillis()
-            Settings.geoipLastVersion = readVersionFromUrl(url) ?: ""
-            Settings.geoipLastError = ""
+            setLastUpdate(System.currentTimeMillis())
+            setLastVersion(readVersionFromUrl(url) ?: "")
+            setLastError("")
             target.length()
         }.onFailure {
-            Settings.geoipLastError = it.message ?: it.javaClass.simpleName
+            setLastError(it.message ?: it.javaClass.simpleName)
         }
     }
 
@@ -131,7 +166,7 @@ object GeoIPRuleSet {
             connectTimeout = 10_000
             readTimeout = 15_000
             instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "SFA-geoip-updater")
+            setRequestProperty("User-Agent", "SFA-ruleset-updater")
         }
         try {
             if (connection.responseCode != HttpURLConnection.HTTP_OK) return@runCatching null
@@ -141,20 +176,66 @@ object GeoIPRuleSet {
         }
     }.getOrNull()
 
-    private fun looksLikeSrs(file: File): Boolean {
-        if (!file.isFile || file.length() < 16) return false
-        val head = ByteArray(SRS_MAGIC.size)
-        file.inputStream().use { it.read(head) }
-        return head.contentEquals(SRS_MAGIC)
+    private fun looksLikeSrs(f: File): Boolean {
+        if (!f.isFile || f.length() < 16) return false
+        val head = ByteArray(srsMagic.size)
+        f.inputStream().use { it.read(head) }
+        return head.contentEquals(srsMagic)
     }
 
     /** True when auto-update is due according to the stored interval. */
     fun isUpdateDue(): Boolean {
-        if (!Settings.geoipAutoUpdateEnabled) return false
+        if (!autoUpdateEnabled) return false
         if (!exists()) return true
-        val intervalMs = Settings.geoipUpdateIntervalHours * 3_600_000L
+        val intervalMs = updateIntervalHours * 3_600_000L
         if (intervalMs <= 0L) return false
-        val last = Settings.geoipLastUpdate
+        val last = lastUpdateValue
         return last <= 0L || System.currentTimeMillis() - last >= intervalMs
     }
 }
+
+/**
+ * China IPv4 rule-set, referenced from profiles as `geoip-cn`.
+ * Upstream: https://github.com/PHCSJC/sing-geoip-cn
+ */
+val GeoIPRuleSet = RuleSetStore(
+    displayName = "China IP",
+    fileName = Path.GEOIP_RULESET_FILE,
+    assetName = Path.GEOIP_RULESET_ASSET,
+    defaultUrl = "https://raw.githubusercontent.com/PHCSJC/sing-geoip-cn/main/dist/geoip-cn.srs",
+    autoUpdate = { Settings.geoipAutoUpdateEnabled },
+    intervalHours = { Settings.geoipUpdateIntervalHours },
+    lastUpdate = { Settings.geoipLastUpdate },
+    lastVersion = { Settings.geoipLastVersion },
+    lastError = { Settings.geoipLastError },
+    setAutoUpdate = { Settings.geoipAutoUpdateEnabled = it },
+    setIntervalHours = { Settings.geoipUpdateIntervalHours = it },
+    setLastUpdate = { Settings.geoipLastUpdate = it },
+    setLastVersion = { Settings.geoipLastVersion = it },
+    setLastError = { Settings.geoipLastError = it },
+)
+
+/**
+ * Blocked-domain rule-set, referenced from profiles as `gfwlist`.
+ * Upstream: https://github.com/PHCSJC/sing-gfwlist
+ *
+ * This one is a *domain* rule-set, not an IP one: a profile puts it in a rule
+ * that sends the match straight to the proxy, before the `resolve` action, so
+ * those names never need to be resolved through the local DNS at all.
+ */
+val GfwListRuleSet = RuleSetStore(
+    displayName = "Blocked domains",
+    fileName = Path.GFW_RULESET_FILE,
+    assetName = Path.GFW_RULESET_ASSET,
+    defaultUrl = "https://raw.githubusercontent.com/PHCSJC/sing-gfwlist/main/dist/gfwlist.srs",
+    autoUpdate = { Settings.gfwAutoUpdateEnabled },
+    intervalHours = { Settings.gfwUpdateIntervalHours },
+    lastUpdate = { Settings.gfwLastUpdate },
+    lastVersion = { Settings.gfwLastVersion },
+    lastError = { Settings.gfwLastError },
+    setAutoUpdate = { Settings.gfwAutoUpdateEnabled = it },
+    setIntervalHours = { Settings.gfwUpdateIntervalHours = it },
+    setLastUpdate = { Settings.gfwLastUpdate = it },
+    setLastVersion = { Settings.gfwLastVersion = it },
+    setLastError = { Settings.gfwLastError = it },
+)
