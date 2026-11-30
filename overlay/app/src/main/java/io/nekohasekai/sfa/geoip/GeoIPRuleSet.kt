@@ -44,6 +44,17 @@ class RuleSetStore(
     val assetName: String,
     /** Upstream URL used when the caller passes no override. */
     val defaultUrl: String,
+    /**
+     * Extra URLs tried, in order, when [defaultUrl] fails.
+     *
+     * Why this is needed: the app excludes itself from its own VPN (see the
+     * note in BoxService), so the updater's sockets go out over the physical
+     * interface. `raw.githubusercontent.com` is not reachable that way from
+     * mainland China, so every update failed with `timeout` even though the
+     * proxy itself was working. The mirrors below serve the same bytes over
+     * hosts that do resolve.
+     */
+    val mirrorUrls: List<String>,
     private val autoUpdate: () -> Boolean,
     private val intervalHours: () -> Int,
     private val lastUpdate: () -> Long,
@@ -109,54 +120,70 @@ class RuleSetStore(
     }
 
     /**
-     * Downloads the latest rule-set.
+     * Downloads the latest rule-set, trying [defaultUrl] and then every entry
+     * of [mirrorUrls].
      *
      * On any failure the existing file is left untouched and the error is
-     * recorded, so callers keep running on the previous data.
+     * recorded, so callers keep running on the previous data. The returned
+     * error names every URL that was tried, because "timeout" alone does not
+     * tell the user whether the mirror list is also broken.
      */
     suspend fun update(url: String = defaultUrl): Result<Long> = withContext(Dispatchers.IO) {
-        runCatching {
-            directory.mkdirs()
-            val tmp = File(directory, "$fileName.download")
+        val candidates = (listOf(url) + mirrorUrls).distinct()
+        val failures = mutableListOf<String>()
 
-            val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 20_000
-                readTimeout = 60_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "SFA-ruleset-updater")
-                setRequestProperty("Accept", "application/octet-stream")
+        for (candidate in candidates) {
+            val result = runCatching { download(candidate) }
+            if (result.isSuccess) {
+                setLastUpdate(System.currentTimeMillis())
+                setLastVersion(readVersionFromUrl(candidate) ?: "")
+                setLastError("")
+                return@withContext Result.success(result.getOrThrow())
             }
-
-            try {
-                val code = connection.responseCode
-                if (code != HttpURLConnection.HTTP_OK) {
-                    error("HTTP $code")
-                }
-                connection.inputStream.use { input ->
-                    tmp.outputStream().use { output -> input.copyTo(output) }
-                }
-            } finally {
-                connection.disconnect()
-            }
-
-            if (!looksLikeSrs(tmp)) {
-                tmp.delete()
-                error("downloaded file is not a valid srs rule-set")
-            }
-
-            val target = file
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
-
-            setLastUpdate(System.currentTimeMillis())
-            setLastVersion(readVersionFromUrl(url) ?: "")
-            setLastError("")
-            target.length()
-        }.onFailure {
-            setLastError(it.message ?: it.javaClass.simpleName)
+            failures += "$candidate: ${result.exceptionOrNull()?.message}"
         }
+
+        val message = failures.joinToString(" | ")
+        setLastError(message)
+        Result.failure(IllegalStateException(message))
+    }
+
+    /** One download attempt against a single URL. */
+    private fun download(url: String): Long {
+        directory.mkdirs()
+        val tmp = File(directory, "$fileName.download")
+
+        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 45_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "SFA-ruleset-updater")
+            setRequestProperty("Accept", "application/octet-stream")
+        }
+
+        try {
+            val code = connection.responseCode
+            if (code != HttpURLConnection.HTTP_OK) {
+                error("HTTP $code")
+            }
+            connection.inputStream.use { input ->
+                tmp.outputStream().use { output -> input.copyTo(output) }
+            }
+        } finally {
+            connection.disconnect()
+        }
+
+        if (!looksLikeSrs(tmp)) {
+            tmp.delete()
+            error("not a valid srs rule-set")
+        }
+
+        val target = file
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+        return target.length()
     }
 
     /** Reads the sibling `version` file; purely informational, never fatal. */
@@ -203,6 +230,10 @@ val GeoIPRuleSet = RuleSetStore(
     fileName = Path.GEOIP_RULESET_FILE,
     assetName = Path.GEOIP_RULESET_ASSET,
     defaultUrl = "https://raw.githubusercontent.com/PHCSJC/sing-geoip-cn/main/dist/geoip-cn.srs",
+    mirrorUrls = listOf(
+        "https://cdn.jsdelivr.net/gh/PHCSJC/sing-geoip-cn@main/dist/geoip-cn.srs",
+        "https://gcore.jsdelivr.net/gh/PHCSJC/sing-geoip-cn@main/dist/geoip-cn.srs",
+    ),
     autoUpdate = { Settings.geoipAutoUpdateEnabled },
     intervalHours = { Settings.geoipUpdateIntervalHours },
     lastUpdate = { Settings.geoipLastUpdate },
@@ -228,6 +259,10 @@ val GfwListRuleSet = RuleSetStore(
     fileName = Path.GFW_RULESET_FILE,
     assetName = Path.GFW_RULESET_ASSET,
     defaultUrl = "https://raw.githubusercontent.com/PHCSJC/sing-gfwlist/main/dist/gfwlist.srs",
+    mirrorUrls = listOf(
+        "https://cdn.jsdelivr.net/gh/PHCSJC/sing-gfwlist@main/dist/gfwlist.srs",
+        "https://gcore.jsdelivr.net/gh/PHCSJC/sing-gfwlist@main/dist/gfwlist.srs",
+    ),
     autoUpdate = { Settings.gfwAutoUpdateEnabled },
     intervalHours = { Settings.gfwUpdateIntervalHours },
     lastUpdate = { Settings.gfwLastUpdate },
