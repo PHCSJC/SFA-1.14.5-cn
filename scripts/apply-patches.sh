@@ -5,12 +5,18 @@
 #
 # The repository keeps the changes in two forms on purpose:
 #
-#   scripts/custom.patch   - edits to files that already exist upstream
-#   overlay/               - files that do not exist upstream at all
+#   scripts/patch.py  - anchored edits to files that already exist upstream
+#   overlay/          - files that do not exist upstream at all
 #
-# A patch breaks whenever upstream touches the same hunk, so the script
-# reports which file failed instead of leaving a half-patched tree. The
-# overlay half is plain file copying and cannot conflict.
+# Why anchored edits instead of a unified diff
+# --------------------------------------------
+# A `.patch` file breaks the moment upstream touches any neighbouring line,
+# and the failure mode is a half-applied tree that may still compile. patch.py
+# instead matches an exact string, asserts it occurs exactly once, and aborts
+# the whole run naming the file and the intent. That is a much better signal
+# than "hunk #7 failed".
+#
+# The overlay half is plain file copying and cannot conflict.
 
 set -euo pipefail
 
@@ -25,17 +31,10 @@ if [ ! -d "$SFA_DIR/app/src/main" ]; then
 fi
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PATCH_FILE="$REPO_DIR/scripts/custom.patch"
 OVERLAY_DIR="$REPO_DIR/overlay"
 
-echo "==> applying $PATCH_FILE"
-if ! git -C "$SFA_DIR" apply --verbose --whitespace=nowarn "$PATCH_FILE"; then
-  echo "error: patch failed to apply" >&2
-  echo "       upstream most likely changed one of the patched files." >&2
-  echo "       run: git -C $SFA_DIR apply --check -v $PATCH_FILE" >&2
-  echo "       to see the rejected hunks, then refresh scripts/custom.patch." >&2
-  exit 1
-fi
+echo "==> applying anchored edits"
+python3 "$REPO_DIR/scripts/patch.py" "$SFA_DIR"
 
 echo "==> copying overlay from $OVERLAY_DIR"
 ( cd "$OVERLAY_DIR" && find . -type f -print0 ) | while IFS= read -r -d '' rel; do
@@ -48,6 +47,19 @@ done
 echo "==> adapting to libbox 1.14.5 API"
 python3 "$REPO_DIR/scripts/adapt-libbox-1.14.5.py" "$SFA_DIR"
 
+echo "==> verifying bundled rule-sets"
+for f in "$SFA_DIR/app/src/main/assets/geoip-cn.srs" "$SFA_DIR/app/src/main/assets/gfwlist.srs"; do
+  if [ ! -s "$f" ]; then
+    echo "error: $f missing or empty" >&2
+    exit 1
+  fi
+  # sing-box binary rule-sets start with the ASCII magic "SRS".
+  if [ "$(head -c 3 "$f")" != "SRS" ]; then
+    echo "error: $f is not a sing-box binary rule-set" >&2
+    exit 1
+  fi
+  echo "    $(basename "$f") $(stat -c %s "$f") bytes, magic OK"
+done
+
 echo "==> done"
 git -C "$SFA_DIR" status --short
-
