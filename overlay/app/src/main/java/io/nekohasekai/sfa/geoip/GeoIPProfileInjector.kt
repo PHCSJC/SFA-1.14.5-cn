@@ -67,6 +67,7 @@ object GeoIPProfileInjector {
             // normalization always runs, see the note above
             val sniffChanged = normalizeSniffRule(route)
             val stackChanged = normalizeTunStack(root)
+            val resolverChanged = breakResolverLoop(root, route)
 
             val rewriteChanged = if (localPath.isEmpty()) {
                 false
@@ -74,7 +75,7 @@ object GeoIPProfileInjector {
                 rewriteChinaIpRuleSets(route, localPath)
             }
 
-            if (!sniffChanged && !stackChanged && !rewriteChanged) {
+            if (!sniffChanged && !stackChanged && !resolverChanged && !rewriteChanged) {
                 return profileJson
             }
             root.put("route", route)
@@ -106,6 +107,77 @@ object GeoIPProfileInjector {
             route.put("rule_set", rewritten)
         }
         return changed
+    }
+
+    /**
+     * Breaks the resolver / proxy dependency loop.
+     *
+     * The loop
+     * --------
+     * When an outbound's `server` is a domain name, sing-box has to resolve it
+     * before it can dial. That resolution goes through `dns`, and the transport
+     * it uses is chosen by `route.default_domain_resolver`. If that transport
+     * itself carries a `detour` pointing back at the outbound we are trying to
+     * build, nothing can ever start:
+     *
+     *     proxy.server = example.com
+     *       -> resolve example.com
+     *         -> route.default_domain_resolver = "remote"
+     *           -> remote = { detour: "proxy" }
+     *             -> needs proxy, which needs the resolution we are inside of
+     *
+     * Observed on device as a ten second timeout repeated forever:
+     *
+     *     dns: lookup domain cm.azaz.eu.org
+     *     dns: lookup failed for cm.azaz.eu.org: dial TCP connection: context deadline exceeded
+     *     dns: lookup domain cm.azaz.eu.org
+     *
+     * The fix
+     * -------
+     * Point `route.default_domain_resolver` at a server that has no `detour`.
+     * That server answers over the physical interface, so it works before any
+     * outbound exists. The user's own DNS routing inside `dns.rules` is left
+     * untouched: only the resolver used for bootstrapping outbound servers is
+     * changed.
+     *
+     * Nothing is changed when there is no loop, when the resolver already has
+     * no detour, or when no detour-free server exists.
+     */
+    private fun breakResolverLoop(root: JSONObject, route: JSONObject): Boolean {
+        val resolverName = route.optString("default_domain_resolver")
+        if (resolverName.isEmpty()) return false
+
+        val dns = root.optJSONObject("dns") ?: return false
+        val servers = dns.optJSONArray("servers") ?: return false
+
+        fun detourOf(tag: String): String? {
+            for (i in 0 until servers.length()) {
+                val server = servers.optJSONObject(i) ?: continue
+                if (server.optString("tag") != tag) continue
+                val detour = server.optString("detour")
+                return detour.ifEmpty { null }
+            }
+            return null
+        }
+
+        // The configured resolver is fine when it does not ride an outbound.
+        if (detourOf(resolverName) == null) return false
+
+        // Find a server that can answer without any outbound in place.
+        var fallback: String? = null
+        for (i in 0 until servers.length()) {
+            val server = servers.optJSONObject(i) ?: continue
+            val tag = server.optString("tag")
+            if (tag.isEmpty()) continue
+            if (server.optString("detour").isNotEmpty()) continue
+            if (server.optString("type") == "fakeip") continue
+            fallback = tag
+            break
+        }
+        if (fallback == null) return false
+
+        route.put("default_domain_resolver", fallback)
+        return true
     }
 
     /**
