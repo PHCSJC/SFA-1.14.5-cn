@@ -104,11 +104,15 @@ object GeoIPProfileInjector {
     /**
      * Points every rule-set whose tag is in [aliases] at [localPath].
      *
+     * [localPath] may be absolute or a bare file name; a bare name is written
+     * through unchanged so the profile stays portable. See [relativeName].
+     *
      * Returns true when at least one entry was rewritten, so the caller knows
      * whether the serialised profile differs from the input.
      */
     private fun rewriteRuleSets(route: JSONObject, aliases: Set<String>, localPath: String): Boolean {
         val ruleSets = route.optJSONArray("rule_set") ?: return false
+        val path = relativeName(localPath)
         var changed = false
         val rewritten = JSONArray()
         for (i in 0 until ruleSets.length()) {
@@ -118,7 +122,7 @@ object GeoIPProfileInjector {
                 rewritten.put(entry)
                 continue
             }
-            rewritten.put(localRuleSet(tag, localPath))
+            rewritten.put(localRuleSet(tag, path))
             changed = true
         }
         if (changed) {
@@ -247,6 +251,26 @@ object GeoIPProfileInjector {
     }
 
     /**
+     * Turns the app-managed absolute paths into the bare file names a profile
+     * should carry.
+     *
+     * Why a bare name works
+     * ---------------------
+     * sing-box resolves a relative rule-set path as
+     * `filemanager.BasePath(ctx, path)`, and libbox installs that manager with
+     * `WithDefault(ctx, sWorkingPath, sTempPath, ...)`. SFA sets `workingPath`
+     * to `getExternalFilesDir(null)`, so `"path": "gfwlist.srs"` resolves to
+     * `<external files dir>/gfwlist.srs` — exactly where [GeoIPRuleSet] and
+     * [GfwListRuleSet] keep the files.
+     *
+     * The benefit is portability: the profile no longer hardcodes
+     * `/data/user/0/io.nekohasekai.sfa/...`, so it keeps working across a
+     * reinstall that changes the uid, a work-profile clone, or a second device.
+     */
+    private fun relativeName(absolutePath: String): String =
+        absolutePath.substringAfterLast('/')
+
+    /**
      * Restricts `sniff` to DNS so it cannot stall the rule chain.
      *
      * Why the port restriction and not just a timeout
@@ -288,5 +312,6 @@ object GeoIPProfileInjector {
 
     /** True when the profile already points a bundled rule-set at its local file. */
     fun alreadyLocal(profileJson: String, localPath: String): Boolean =
-        profileJson.contains("\"type\":\"local\"") && profileJson.contains(localPath)
+        profileJson.contains("\"type\":\"local\"") &&
+            profileJson.contains("\"${relativeName(localPath)}\"")
 }
