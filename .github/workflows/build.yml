@@ -17,14 +17,14 @@ on:
       sing_box_ref:
         description: 'sing-box tag to build libbox from'
         required: false
-        default: 'v1.14.5'
+        default: 'v1.14.7'
       sfa_ref:
         description: 'SFA tag/branch/commit to build the APK from'
         required: false
         default: 'ae93152'
 
 env:
-  SING_BOX_REF: ${{ github.event.inputs.sing_box_ref || 'v1.14.5' }}
+  SING_BOX_REF: ${{ github.event.inputs.sing_box_ref || 'v1.14.7' }}
   SFA_REF: ${{ github.event.inputs.sfa_ref || 'ae93152' }}
   GO_VERSION: '1.26.8'
   JAVA_VERSION: '17'
@@ -52,7 +52,7 @@ env:
 
 jobs:
   libbox:
-    name: Build libbox (${{ github.event.inputs.sing_box_ref || 'v1.14.5' }})
+    name: Build libbox (${{ github.event.inputs.sing_box_ref || 'v1.14.7' }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -100,29 +100,62 @@ jobs:
       - name: gomobile init
         run: gomobile init
 
-      # hysteria v1 定制版 support. Two independent gaps are closed here:
+      # hysteria v1 定制版 support. Three things are wired together here, and
+      # getting any one wrong breaks the others:
+      #
       #   1. `protocol: wechat-video` — sing-quic has no WeChat video obfs at
       #      all; a server using it never answers a plain QUIC handshake, the
       #      client just logs `timeout: no recent network activity`.
       #   2. protocol version 4 — the target server runs patched v1.3.5
       #      (UDP 0-RTT), which bumped 3 -> 4 and added UDPSessionID.
-      # Both are required; fixing one leaves the other failing.
+      #   3. OLD sing-quic + OLD quic-go. sing-box v1.14.7 bumped sing-quic to
+      #      20261130, which replaced the XPlus codec with a PacketConn wrapper:
+      #          - XPlusCodec / NewXPlusCodec / Encode / Decode   (removed)
+      #          + NewXPlusPacketConn / XPlusPacketConn           (added)
+      #      Our hysteria/wechat.go wraps XPlus inside the WeChat header, so it
+      #      needs the codec API. And mod.16 of quic-go dropped
+      #      PacketCodec/PacketInterceptor, which the old sing-quic depends on:
+      #          ../sing-quic/quic.go:249: undefined: quic.PacketCodec
+      #      Measured: pinning BOTH builds cleanly:
+      #          go build ./protocol/hysteria/...      exit=0
+      #          go build ./experimental/libbox/...    exit=0
+      #      Pinning only sing-quic fails on the quic-go symbols above.
+      #
+      # Cost of the pin: commit c2f00876 "Fix Hysteria Brutal ACK pacing and
+      # drop oversized Gecko packets" lives in quic-go mod.16 and therefore
+      # cannot be taken. It mainly affects hysteria v2, which is only a backup
+      # here.
       - name: Apply hysteria v1 custom support
         run: |
-          SQ_VER="$(cd sing-box && go list -m -f '{{.Version}}' github.com/sagernet/sing-quic)"
-          echo "sing-quic $SQ_VER"
-          mkdir -p sing-quic
-          cp -a "$(go env GOMODCACHE)/github.com/sagernet/sing-quic@${SQ_VER}/." sing-quic/
+          # Pin quic-go back to the version the custom hysteria v1 was built
+          # against (see the note above).
+          sed -i "\|replace github.com/sagernet/quic-go|d" sing-box/go.mod
+          echo "replace github.com/sagernet/quic-go => github.com/sagernet/quic-go v0.61.0-sing-box-mod.15" >> sing-box/go.mod
+
+          # Fetch the OLD sing-quic, not whatever go.mod currently asks for.
+          # `go mod download` cannot be used: sing-box's go.mod declares
+          # `go 1.26.0`, and the pinned sing-quic is the 20261126 build. Pulling
+          # the module zip straight from the proxy avoids both problems.
+          SQ_VER="v0.7.2-0.20261126024618-6fa4bb84d0bd"
+          echo "pinned sing-quic $SQ_VER"
+          curl -fsSL --max-time 180 \
+            "https://proxy.golang.org/github.com/sagernet/sing-quic/@v/${SQ_VER}.zip" \
+            -o sing-quic.zip
+          rm -rf sing-quic && mkdir -p sing-quic
+          unzip -q -o sing-quic.zip -d sing-quic-unpack
+          cp -a sing-quic-unpack/github.com/sagernet/sing-quic@${SQ_VER}/. sing-quic/
           chmod -R u+w sing-quic
-          # The replace directive must exist BEFORE the patch script's own
-          # verification step, otherwise `go build` resolves sing-quic from the
-          # module cache (unpatched) and fails with
+
+          # The replace must exist BEFORE the patch script's own verification
+          # step, otherwise `go build` resolves sing-quic from the module cache
+          # (unpatched) and fails with
           #   unknown field Protocol in ...hysteria.ClientOptions
           sed -i "\|replace github.com/sagernet/sing-quic|d" sing-box/go.mod
           echo "replace github.com/sagernet/sing-quic => $GITHUB_WORKSPACE/sing-quic" >> sing-box/go.mod
           bash "$GITHUB_WORKSPACE/build/scripts/apply-hysteria1.sh" "$PWD/sing-quic"
           cd sing-box
-          grep -n 'replace github.com/sagernet/sing-quic' go.mod
+          grep -n 'replace github.com/sagernet/\(sing-quic\|quic-go\)' go.mod
+          go mod tidy >/dev/null 2>&1 || true
           go build -tags with_gvisor,with_quic ./protocol/hysteria/...
           echo "hysteria v1 custom build OK"
 
