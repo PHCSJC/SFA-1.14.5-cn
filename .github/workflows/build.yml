@@ -24,7 +24,15 @@ on:
         default: 'ae93152'
 
 env:
+  # Two separate things on purpose:
+  #   SING_BOX_REF    what to check out (a real upstream tag, so `git describe`
+  #                   and the checkout step both work)
+  #   SING_BOX_VERSION what libbox reports as its own version
+  # They differ because this build carries changes upstream does not have
+  # (hysteria v1 wechat-video + protocol v4), so calling it plain "v1.14.8"
+  # would misreport what is running.
   SING_BOX_REF: ${{ github.event.inputs.sing_box_ref || 'v1.14.8' }}
+  SING_BOX_VERSION: 'v1.14.8-hy1'
   SFA_REF: ${{ github.event.inputs.sfa_ref || 'ae93152' }}
   GO_VERSION: '1.26.8'
   JAVA_VERSION: '17'
@@ -108,41 +116,41 @@ jobs:
       #      client just logs `timeout: no recent network activity`.
       #   2. protocol version 4 — the target server runs patched v1.3.5
       #      (UDP 0-RTT), which bumped 3 -> 4 and added UDPSessionID.
-      #   3. OLD sing-quic + OLD quic-go. sing-box v1.14.7 bumped sing-quic to
-      #      20261130, which replaced the XPlus codec with a PacketConn wrapper:
-      #          - XPlusCodec / NewXPlusCodec / Encode / Decode   (removed)
-      #          + NewXPlusPacketConn / XPlusPacketConn           (added)
-      #      Our hysteria/wechat.go wraps XPlus inside the WeChat header, so it
-      #      needs the codec API. And mod.16 of quic-go dropped
-      #      PacketCodec/PacketInterceptor, which the old sing-quic depends on:
-      #          ../sing-quic/quic.go:249: undefined: quic.PacketCodec
-      #      Measured: pinning BOTH builds cleanly:
-      #          go build ./protocol/hysteria/...      exit=0
-      #          go build ./experimental/libbox/...    exit=0
-      #      Pinning only sing-quic fails on the quic-go symbols above.
+      #   3. XPlus obfuscation applied in the right order.
       #
-      #      v1.14.8 bumped sing-quic again (20261204). Verified it STILL has no
-      #      XPlusCodec (grep XPlusCodec => 0), so the 20261126 pin stays. Its
-      #      quic-go requirement is unchanged at mod.16, so the mod.15 pin is
-      #      still valid and needs no edit.
+      # On (3): sing-quic used to export `XPlusCodec` (encode/decode over a byte
+      # slice), which is the shape we need — add the 13-byte WeChat header to a
+      # datagram, then obfuscate only the payload after it. The 20261130 release
+      # deleted that API and replaced it with `XPlusPacketConn`, whose ordering
+      # is the opposite of ours (XPlus would end up outside the header and the
+      # server would reject every packet).
       #
-      # Cost of the pin: commit c2f00876 "Fix Hysteria Brutal ACK pacing and
-      # drop oversized Gecko packets" lives in quic-go mod.16 and therefore
-      # cannot be taken. It mainly affects hysteria v2, which is only a backup
-      # here.
+      # We therefore carry our own copy of the ~20-line algorithm in
+      # scripts/wechat.go, so nothing in our tree calls the removed API. That
+      # removed the need to pin ANY dependency:
+      #
+      #   - sing-quic: replaced by the in-tree copy, but at the version the
+      #                kernel itself asks for (20261204), so we are one
+      #                pseudo-version away from upstream at most.
+      #   - quic-go  : not pinned at all — we use mod.16 exactly like upstream.
+      #
+      # This supersedes the earlier arrangement where BOTH sing-quic and
+      # quic-go had to be held back at their v1.14.5 era versions.
+      #
+      # Consequence: commit c2f00876 "Fix Hysteria Brutal ACK pacing and drop
+      # oversized Gecko packets" IS now included, because it lives in
+      # quic-go mod.16 which we no longer pin away from.
       - name: Apply hysteria v1 custom support
         run: |
-          # Pin quic-go back to the version the custom hysteria v1 was built
-          # against (see the note above).
+          # No dependency pins: the XPlus algorithm is inlined in our wechat.go
+          # (see the note above), so the kernel's own dependency versions apply.
           sed -i "\|replace github.com/sagernet/quic-go|d" sing-box/go.mod
-          echo "replace github.com/sagernet/quic-go => github.com/sagernet/quic-go v0.61.0-sing-box-mod.15" >> sing-box/go.mod
 
-          # Fetch the OLD sing-quic, not whatever go.mod currently asks for.
-          # `go mod download` cannot be used: sing-box's go.mod declares
-          # `go 1.26.0`, and the pinned sing-quic is the 20261126 build. Pulling
-          # the module zip straight from the proxy avoids both problems.
-          SQ_VER="v0.7.2-0.20261126024618-6fa4bb84d0bd"
-          echo "pinned sing-quic $SQ_VER"
+          # Fetch the sing-quic the kernel expects, explicitly. `go list -m`
+          # cannot be used (once the replace below is installed it reports the
+          # replacement), and `go mod download` trips over the go directive.
+          SQ_VER="v0.7.2-0.20261204043913-9b628e33ef1b"
+          echo "sing-quic $SQ_VER"
           curl -fsSL --max-time 180 \
             "https://proxy.golang.org/github.com/sagernet/sing-quic/@v/${SQ_VER}.zip" \
             -o sing-quic.zip
@@ -159,7 +167,7 @@ jobs:
           echo "replace github.com/sagernet/sing-quic => $GITHUB_WORKSPACE/sing-quic" >> sing-box/go.mod
           bash "$GITHUB_WORKSPACE/build/scripts/apply-hysteria1.sh" "$PWD/sing-quic"
           cd sing-box
-          grep -n 'replace github.com/sagernet/\(sing-quic\|quic-go\)' go.mod
+          grep -n 'replace github.com/sagernet/sing-quic' go.mod
           go mod tidy >/dev/null 2>&1 || true
           go build -tags with_gvisor,with_quic ./protocol/hysteria/...
           echo "hysteria v1 custom build OK"
@@ -167,7 +175,7 @@ jobs:
       - name: Build libbox
         run: |
           cd sing-box
-          GOFLAGS=-mod=mod bash "$GITHUB_WORKSPACE/build/scripts/build-libbox.sh" "$SING_BOX_REF"
+          GOFLAGS=-mod=mod bash "$GITHUB_WORKSPACE/build/scripts/build-libbox.sh" "$SING_BOX_VERSION"
 
       - name: Show artefacts
         run: |
@@ -348,7 +356,7 @@ jobs:
           tag_name: build-${{ github.run_number }}
           name: SFA 1.14.5-cn build ${{ github.run_number }}
           body: |
-            sing-box `${{ env.SING_BOX_REF }}` + SFA `${{ env.SFA_REF }}`
+            sing-box `${{ env.SING_BOX_VERSION }}` (upstream `${{ env.SING_BOX_REF }}`) + SFA `${{ env.SFA_REF }}`
 
             Minimal build: hysteria v1 (wechat-video obfs + protocol v4) and
             hysteria v2 only. Tags: `with_gvisor,with_quic`.
