@@ -354,7 +354,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          name: SFA 1.14.5-cn build ${{ github.run_number }}
+          name: SFA ${{ env.SING_BOX_VERSION }} build ${{ github.run_number }}
           body: |
             sing-box `${{ env.SING_BOX_VERSION }}` (upstream `${{ env.SING_BOX_REF }}`) + SFA `${{ env.SFA_REF }}`
 
