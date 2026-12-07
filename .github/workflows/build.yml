@@ -32,7 +32,7 @@ env:
   # (hysteria v1 wechat-video + protocol v4), so calling it plain "v1.14.8"
   # would misreport what is running.
   SING_BOX_REF: ${{ github.event.inputs.sing_box_ref || 'v1.14.8' }}
-  SING_BOX_VERSION: 'v1.14.8-hy1'
+  SING_BOX_VERSION: 'v1.14.8-hy2'
   SFA_REF: ${{ github.event.inputs.sfa_ref || 'ae93152' }}
   GO_VERSION: '1.26.8'
   JAVA_VERSION: '17'
