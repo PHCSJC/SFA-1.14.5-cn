@@ -336,52 +336,6 @@ edit(
     "add the rule-set entry to the settings list",
 )
 
-# ------------------------------------------------------ NewProfileScreen.kt
-edit(
-    "app/src/main/java/io/nekohasekai/sfa/compose/screen/configuration/NewProfileScreen.kt",
-    '''import io.nekohasekai.sfa.compose.topbar.OverrideTopBar''',
-    '''import io.nekohasekai.sfa.compose.topbar.OverrideTopBar
-
-// MIME filter for the system picker when importing a profile.
-//
-// This must stay the catch-all wildcard. Measured on MIUI with Android 14,
-// opening the picker for the same folder gives:
-//
-//     application/json          -> "no files"
-//     application/octet-stream  -> "no files"
-//     text/plain                -> the .json files appear
-//     catch-all                 -> the .json files appear
-//
-// The reason is that this ROM's MediaStore indexes .json as text/plain, so a
-// filter of application/json hides every profile the user wants to import.
-// Narrowing the filter would silently empty the picker again.
-private val IMPORT_MIME_TYPES = arrayOf(
-    "*/*",
-)''',
-    "document why the picker needs a wildcard MIME",
-)
-
-edit(
-    "app/src/main/java/io/nekohasekai/sfa/compose/screen/configuration/NewProfileScreen.kt",
-    "            contract = ActivityResultContracts.GetContent(),",
-    '''            // GetContent() with no argument sends `*/*`, and MIUI's
-            // DocumentsUI renders `*/*` as "no files" inside Download - the
-            // picker shows an empty list even though the documents provider can
-            // read the files. OpenDocument() takes its MIME list at launch()
-            // time and makes the list appear.
-            contract = ActivityResultContracts.OpenDocument(),''',
-    "switch to OpenDocument, MIME list is supplied at launch()",
-)
-
-edit(
-    "app/src/main/java/io/nekohasekai/sfa/compose/screen/configuration/NewProfileScreen.kt",
-    'onClick = { filePickerLauncher.launch("*/*") },',
-    '''// OpenDocument's launch argument is Array<String>, and it must be the
-                                    // same wildcard list as the contract input.
-                                    onClick = { filePickerLauncher.launch(IMPORT_MIME_TYPES) },''',
-    "OpenDocument takes an Array<String>, not a bare MIME string",
-)
-
 # -------------------------------------------------------- gradle.properties
 edit(
     "gradle.properties",
