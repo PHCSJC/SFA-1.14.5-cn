@@ -336,6 +336,60 @@ edit(
     "add the rule-set entry to the settings list",
 )
 
+# ------------------------------------------------------ ProfileImportHandler.kt
+edit(
+    "app/src/main/java/io/nekohasekai/sfa/compose/screen/configuration/ProfileImportHandler.kt",
+    '''import io.nekohasekai.sfa.database.TypedProfile
+import kotlinx.coroutines.Dispatchers''',
+    '''import io.nekohasekai.sfa.database.TypedProfile
+import io.nekohasekai.sfa.geoip.GeoIPProfileInjector
+import io.nekohasekai.sfa.geoip.GeoIPRuleSet
+import io.nekohasekai.sfa.geoip.GfwListRuleSet
+import kotlinx.coroutines.Dispatchers''',
+    "import the rule-set injector for import-time validation",
+)
+
+edit(
+    "app/src/main/java/io/nekohasekai/sfa/compose/screen/configuration/ProfileImportHandler.kt",
+    '''            // Validate the JSON configuration using sing-box
+            try {
+                // Try to check the configuration
+                Libbox.checkConfig(jsonContent)''',
+    '''            // Validate the JSON configuration using sing-box.
+            //
+            // The rule-sets must exist and the profile must point at them
+            // BEFORE checkConfig(), because checkConfig() runs the same
+            // `initialize router` stage the service does: a relative `path`
+            // such as "gfwlist.srs" is resolved against the libbox working
+            // directory, and on a fresh install nothing has been extracted
+            // there yet. Validating the raw text therefore fails with
+            //     invalid sing-box configuration:
+            //     initialize router: parse rule-set[0]:
+            //     open .../gfwlist.srs: no such file or directory
+            // even though the very same profile starts fine afterwards.
+            val preparedContent = try {
+                var geoipPath = ""
+                var gfwPath = ""
+                try {
+                    geoipPath = GeoIPRuleSet.ensureInstalled().absolutePath
+                } catch (_: Exception) {
+                }
+                try {
+                    gfwPath = GfwListRuleSet.ensureInstalled().absolutePath
+                } catch (_: Exception) {
+                }
+                GeoIPProfileInjector.inject(jsonContent, geoipPath, gfwPath)
+            } catch (_: Exception) {
+                // Best effort: fall back to the raw text so a profile that
+                // references no bundled rule-set still imports.
+                jsonContent
+            }
+            try {
+                // Try to check the configuration
+                Libbox.checkConfig(preparedContent)''',
+    "extract rule-sets before validating an imported profile",
+)
+
 # -------------------------------------------------------- gradle.properties
 edit(
     "gradle.properties",
