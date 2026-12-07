@@ -2,10 +2,13 @@ package hysteria
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"math/big"
+	mrand "math/rand"
 	"net"
 	"sync"
+	"time"
 )
 
 // WeChat video call header, copied byte for byte from hysteria v1.3.5
@@ -39,12 +42,83 @@ const (
 	wechatMaxUDPSize = 65535
 )
 
+// XPlus obfuscation, inlined.
+//
+// Why this is a copy instead of a call
+// ------------------------------------
+// sing-quic used to export `XPlusCodec` (Encode/Decode over a byte slice),
+// which is exactly the shape needed here: we add the 13-byte WeChat header to
+// a datagram, then obfuscate only the payload that follows.
+//
+// In the 20261130 release sing-quic replaced that codec with a
+// `XPlusPacketConn` wrapper, whose ordering is the opposite of ours:
+//
+//	upstream:  QUIC -> XPlusPacketConn -> socket     (XPlus outermost)
+//	here:      QUIC -> WeChatConn{header + XPlus}    (header innermost)
+//
+// The server applies XPlus to the PacketConn and the header is written by the
+// datagram relay, so the wire order must stay "header first, then obfuscated
+// payload". Adopting the new wrapper would put XPlus outside the header and the
+// server would reject every packet.
+//
+// The algorithm itself is fixed and tiny, so it is reproduced here verbatim
+// from sing-quic's hysteria/xplus.go:
+//
+//	wire = salt(16 random bytes) || (payload XOR sha256(key || salt))
+//
+// Keeping a local copy means this file no longer depends on sing-quic's
+// removed API, so the sing-quic version can follow upstream again.
+const wechatXPlusSaltLen = 16
+
+type xplusCodec struct {
+	key        []byte
+	randAccess sync.Mutex
+	rand       *mrand.Rand
+}
+
+func newXPlusCodec(key []byte) *xplusCodec {
+	return &xplusCodec{
+		key:  key[:len(key):len(key)],
+		rand: mrand.New(mrand.NewSource(time.Now().UnixNano())),
+	}
+}
+
+// encode prepends a random salt and XORs the payload with sha256(key||salt).
+func (c *xplusCodec) encode(payload []byte) []byte {
+	out := make([]byte, wechatXPlusSaltLen+len(payload))
+	salt := out[:wechatXPlusSaltLen]
+
+	c.randAccess.Lock()
+	_, _ = c.rand.Read(salt)
+	c.randAccess.Unlock()
+
+	key := sha256.Sum256(append(c.key, salt...))
+	for i, b := range payload {
+		out[wechatXPlusSaltLen+i] = b ^ key[i%sha256.Size]
+	}
+	return out
+}
+
+// decode strips and validates the salt, then XORs the payload back.
+// ok is false when the datagram is too short to be a valid XPlus frame.
+func (c *xplusCodec) decode(frame []byte) ([]byte, bool) {
+	if len(frame) <= wechatXPlusSaltLen {
+		return nil, false
+	}
+	key := sha256.Sum256(append(c.key, frame[:wechatXPlusSaltLen]...))
+	out := make([]byte, len(frame)-wechatXPlusSaltLen)
+	for i := range out {
+		out[i] = frame[wechatXPlusSaltLen+i] ^ key[i%sha256.Size]
+	}
+	return out, true
+}
+
 type WeChatConn struct {
 	net.Conn
 
 	// payloadCodec is the XPlus layer applied after the WeChat header, or nil
 	// when the server has no `obfs` password.
-	payloadCodec *XPlusCodec
+	payloadCodec *xplusCodec
 
 	readMu sync.Mutex
 	readBuf []byte
@@ -67,7 +141,7 @@ func NewWeChatConn(conn net.Conn, obfsPassword string) *WeChatConn {
 		writeBuf: make([]byte, wechatMaxUDPSize),
 	}
 	if obfsPassword != "" {
-		c.payloadCodec = NewXPlusCodec([]byte(obfsPassword))
+		c.payloadCodec = newXPlusCodec([]byte(obfsPassword))
 	}
 	// hysteria v1.3.5 seeds with rand.Uint32() & 0xffff.
 	if n, err := rand.Int(rand.Reader, big.NewInt(0x10000)); err == nil {
@@ -103,7 +177,7 @@ func (c *WeChatConn) Read(p []byte) (n int, err error) {
 
 		var out []byte
 		if c.payloadCodec != nil {
-			decoded, ok := c.payloadCodec.Decode(payload, nil)
+			decoded, ok := c.payloadCodec.decode(payload)
 			if !ok || len(decoded) == 0 {
 				continue
 			}
@@ -139,15 +213,7 @@ func (c *WeChatConn) Write(p []byte) (n int, err error) {
 	buf = append(buf, 0x00, 0x10, 0x11, 0x18, 0x30, 0x22, 0x30)
 
 	if c.payloadCodec != nil {
-		var encoded []byte
-		err = c.payloadCodec.Encode(p, func(datagram []byte) error {
-			encoded = append(encoded[:0], datagram...)
-			return nil
-		})
-		if err != nil {
-			return 0, err
-		}
-		buf = append(buf, encoded...)
+		buf = append(buf, c.payloadCodec.encode(p)...)
 	} else {
 		buf = append(buf, p...)
 	}
