@@ -44,8 +44,12 @@ echo "==> copying overlay from $OVERLAY_DIR"
   echo "    $rel"
 done
 
-echo "==> adapting to libbox 1.14.5 API"
-python3 "$REPO_DIR/scripts/adapt-libbox-1.14.5.py" "$SFA_DIR"
+# adapt-libbox-1.14.5.py is no longer needed. It existed only because SFA at
+# ae93152 still declared `override fun useProcFS()`, which libbox 1.14.5 had
+# dropped. SFA 1.14.4 removed that override upstream, so from SFA_REF 80b0d5b
+# (1.14.8) the tree already matches the libbox API and the script has nothing
+# to do. Keeping it would abort the build with
+#     error: useProcFS override not found in expected form
 
 echo "==> verifying bundled rule-sets"
 for f in "$SFA_DIR/app/src/main/assets/geoip-cn.srs" "$SFA_DIR/app/src/main/assets/gfwlist.srs"; do
