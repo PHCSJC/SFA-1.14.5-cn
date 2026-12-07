@@ -110,36 +110,6 @@ import io.nekohasekai.sfa.geoip.GfwListRuleSet''',
 
 edit(
     "app/src/main/java/io/nekohasekai/sfa/bg/BoxService.kt",
-    '''class BoxService(private val service: Service, private val platformInterface: PlatformInterface) : CommandServerHandler {''',
-    '''/**
- * Why the app must always exclude itself from the VPN
- * ---------------------------------------------------
- * With `auto_route`, sing-tun installs `ip rule ... fwmark 0x0/0x20000 lookup tun0`,
- * which sends every unmarked packet from every uid into the tun device. That
- * includes sing-box's own outbound sockets, because the core runs inside this
- * app's process and therefore carries this app's uid.
- *
- * The result is a routing loop: a `direct` outbound dials 123.129.x.x, the
- * kernel routes that packet back into tun0, the core receives its own
- * connection, routes it again, and so on. While the proxy is reachable the loop
- * eventually drains through the proxy so it looks merely slow; once the proxy
- * is dead the packet has nowhere to go and domestic sites stop working
- * entirely - which is exactly the bug this comment prevents.
- *
- * The loop only exists when the core is not excluded from the VPN. `exclude_package`
- * turns into `VpnService.Builder.addDisallowedApplication()`, so the app's own
- * sockets bypass the tun device and reach the network directly.
- *
- * Upstream SFA only sets that list in per-app-proxy mode, so with the default
- * settings the app was inside its own VPN. Adding the self-exclusion on the
- * non-per-app path closes the loop without changing what the user sees.
- */
-class BoxService(private val service: Service, private val platformInterface: PlatformInterface) : CommandServerHandler {''',
-    "document the self-exclusion rationale",
-)
-
-edit(
-    "app/src/main/java/io/nekohasekai/sfa/bg/BoxService.kt",
     '''    private var lastProfileName = ""
 
     private suspend fun startService() {''',
@@ -233,29 +203,6 @@ edit(
 
 edit(
     "app/src/main/java/io/nekohasekai/sfa/bg/BoxService.kt",
-    '''                            } else {
-                                excludePackage =
-                                    PlatformInterfaceWrapper.StringArray((appList - Application.application.packageName).iterator())
-                            }
-                        }
-                    },''',
-    '''                            } else {
-                                excludePackage =
-                                    PlatformInterfaceWrapper.StringArray((appList - Application.application.packageName).iterator())
-                            }
-                        } else {
-                            // selfExcludeGuard: the app must always exclude itself,
-                            // see the note above the class.
-                            excludePackage = PlatformInterfaceWrapper.StringArray(
-                                listOf(Application.application.packageName).iterator(),
-                            )
-                        }
-                    },''',
-    "self-exclusion on the startService path",
-)
-
-edit(
-    "app/src/main/java/io/nekohasekai/sfa/bg/BoxService.kt",
     '''            notification.start()
         } catch (e: Exception) {
             stopAndAlert(Alert.StartService, e.message)''',
@@ -305,27 +252,6 @@ edit(
         val content = prepareContent(rawContent)
         lastProfileName = profile.name''',
     "rewrite the profile in serviceReload0",
-)
-
-edit(
-    "app/src/main/java/io/nekohasekai/sfa/bg/BoxService.kt",
-    '''                        } else {
-                            excludePackage = PlatformInterfaceWrapper.StringArray((appList - Application.application.packageName).iterator())
-                        }
-                    }
-                },''',
-    '''                        } else {
-                            excludePackage = PlatformInterfaceWrapper.StringArray((appList - Application.application.packageName).iterator())
-                        }
-                    } else {
-                        // selfExcludeGuard: the app must always exclude itself,
-                        // see the note above the class.
-                        excludePackage = PlatformInterfaceWrapper.StringArray(
-                            listOf(Application.application.packageName).iterator(),
-                        )
-                    }
-                },''',
-    "self-exclusion on the reload path",
 )
 
 # ----------------------------------------------------------- Navigation.kt
