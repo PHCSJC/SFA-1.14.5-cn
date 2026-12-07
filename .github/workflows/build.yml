@@ -17,14 +17,14 @@ on:
       sing_box_ref:
         description: 'sing-box tag to build libbox from'
         required: false
-        default: 'v1.14.7'
+        default: 'v1.14.8'
       sfa_ref:
         description: 'SFA tag/branch/commit to build the APK from'
         required: false
         default: 'ae93152'
 
 env:
-  SING_BOX_REF: ${{ github.event.inputs.sing_box_ref || 'v1.14.7' }}
+  SING_BOX_REF: ${{ github.event.inputs.sing_box_ref || 'v1.14.8' }}
   SFA_REF: ${{ github.event.inputs.sfa_ref || 'ae93152' }}
   GO_VERSION: '1.26.8'
   JAVA_VERSION: '17'
@@ -52,7 +52,7 @@ env:
 
 jobs:
   libbox:
-    name: Build libbox (${{ github.event.inputs.sing_box_ref || 'v1.14.7' }})
+    name: Build libbox (${{ github.event.inputs.sing_box_ref || 'v1.14.8' }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -120,6 +120,11 @@ jobs:
       #          go build ./protocol/hysteria/...      exit=0
       #          go build ./experimental/libbox/...    exit=0
       #      Pinning only sing-quic fails on the quic-go symbols above.
+      #
+      #      v1.14.8 bumped sing-quic again (20261204). Verified it STILL has no
+      #      XPlusCodec (grep XPlusCodec => 0), so the 20261126 pin stays. Its
+      #      quic-go requirement is unchanged at mod.16, so the mod.15 pin is
+      #      still valid and needs no edit.
       #
       # Cost of the pin: commit c2f00876 "Fix Hysteria Brutal ACK pacing and
       # drop oversized Gecko packets" lives in quic-go mod.16 and therefore
