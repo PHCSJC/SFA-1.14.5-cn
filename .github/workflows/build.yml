@@ -17,7 +17,7 @@ on:
       sing_box_ref:
         description: 'sing-box tag to build libbox from'
         required: false
-        default: 'v1.14.8'
+        default: 'v1.14.9'
       sfa_ref:
         description: 'SFA tag/branch/commit to build the APK from'
         required: false
@@ -31,8 +31,8 @@ env:
   # They differ because this build carries changes upstream does not have
   # (hysteria v1 wechat-video + protocol v4), so calling it plain "v1.14.8"
   # would misreport what is running.
-  SING_BOX_REF: ${{ github.event.inputs.sing_box_ref || 'v1.14.8' }}
-  SING_BOX_VERSION: 'v1.14.8-hy3'
+  SING_BOX_REF: ${{ github.event.inputs.sing_box_ref || 'v1.14.9' }}
+  SING_BOX_VERSION: 'v1.14.9-hy1'
   SFA_REF: ${{ github.event.inputs.sfa_ref || '80b0d5b' }}
   GO_VERSION: '1.26.8'
   JAVA_VERSION: '17'
@@ -60,7 +60,7 @@ env:
 
 jobs:
   libbox:
-    name: Build libbox (${{ github.event.inputs.sing_box_ref || 'v1.14.8' }})
+    name: Build libbox (${{ github.event.inputs.sing_box_ref || 'v1.14.9' }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -149,7 +149,7 @@ jobs:
           # Fetch the sing-quic the kernel expects, explicitly. `go list -m`
           # cannot be used (once the replace below is installed it reports the
           # replacement), and `go mod download` trips over the go directive.
-          SQ_VER="v0.7.2-0.20261204043913-9b628e33ef1b"
+          SQ_VER="v0.7.2-0.20261207120018-a512d1004402"
           echo "sing-quic $SQ_VER"
           curl -fsSL --max-time 180 \
             "https://proxy.golang.org/github.com/sagernet/sing-quic/@v/${SQ_VER}.zip" \
