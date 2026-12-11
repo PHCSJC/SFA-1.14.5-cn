@@ -336,6 +336,24 @@ edit(
     "add the rule-set entry to the settings list",
 )
 
+# ------------------------------------------------ PlatformInterfaceWrapper.kt
+edit(
+    "app/src/main/java/io/nekohasekai/sfa/bg/PlatformInterfaceWrapper.kt",
+    '''    override fun underNetworkExtension(): Boolean = false
+
+    override fun includeAllNetworks(): Boolean = false''',
+    '''    override fun underNetworkExtension(): Boolean = false
+
+    // sing-box v1.14.9 added UnderAppStore() to libbox.PlatformInterface
+    // (commit 62d6fd37, "Disable loopback address in App Store builds").
+    // Every non-App-Store platform returns false; iOS builds compiled with
+    // TESTFLIGHT return true and skip the loopback address.
+    override fun underAppStore(): Boolean = false
+
+    override fun includeAllNetworks(): Boolean = false''',
+    "implement underAppStore, required by libbox 1.14.9",
+)
+
 # ------------------------------------------------------ ProfileImportHandler.kt
 edit(
     "app/src/main/java/io/nekohasekai/sfa/compose/screen/configuration/ProfileImportHandler.kt",
