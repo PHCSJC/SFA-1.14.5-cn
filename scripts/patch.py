@@ -354,6 +354,26 @@ edit(
     "implement underAppStore, required by libbox 1.14.9",
 )
 
+# ------------------------------------------- PlatformInterfaceWrapper.kt
+edit(
+    "app/src/main/java/io/nekohasekai/sfa/bg/PlatformInterfaceWrapper.kt",
+    '''        override fun masterFD(): Int = masterPfd.fd
+
+        override fun resize(rows: Int, cols: Int) {''',
+    '''        override fun masterFD(): Int = masterPfd.fd
+
+        // sing-box v1.14.11 added StderrFD() to libbox.ShellSession
+        // (commit 56172814, "Separate stderr from stdout for non-interactive
+        // Tailscale SSH commands"). The root session travels over AIDL
+        // (IRootShellSession), which has no stderr descriptor to forward, so
+        // report -1: the same value the Go side returns for PTY sessions,
+        // where stdout and stderr share one descriptor.
+        override fun stderrFD(): Int = -1
+
+        override fun resize(rows: Int, cols: Int) {''',
+    "implement stderrFD, required by libbox 1.14.11",
+)
+
 # ------------------------------------------------------ ProfileImportHandler.kt
 edit(
     "app/src/main/java/io/nekohasekai/sfa/compose/screen/configuration/ProfileImportHandler.kt",
