@@ -32,7 +32,7 @@ env:
   # (hysteria v1 wechat-video + protocol v4), so calling it plain "v1.14.10"
   # would misreport what is running.
   SING_BOX_REF: ${{ github.event.inputs.sing_box_ref || 'v1.14.11' }}
-  SING_BOX_VERSION: 'v1.14.11-hy1'
+  SING_BOX_VERSION: ${{ github.event.inputs.sing_box_ref && format('{0}-hy1', github.event.inputs.sing_box_ref) || 'v1.14.11-hy1' }}
   SFA_REF: ${{ github.event.inputs.sfa_ref || '80b0d5b' }}
   GO_VERSION: '1.26.8'
   JAVA_VERSION: '17'
@@ -149,7 +149,11 @@ jobs:
           # Fetch the sing-quic the kernel expects, explicitly. `go list -m`
           # cannot be used (once the replace below is installed it reports the
           # replacement), and `go mod download` trips over the go directive.
-          SQ_VER="v0.7.2-0.20261222105445-4e091c605615"
+          SQ_VER="$(awk '$1 == "github.com/sagernet/sing-quic" { print $2; exit }' sing-box/go.mod)"
+          if [ -z "$SQ_VER" ]; then
+            echo "ERROR: could not determine sing-quic version from sing-box/go.mod" >&2
+            exit 1
+          fi
           echo "sing-quic $SQ_VER"
           curl -fsSL --max-time 180 \
             "https://proxy.golang.org/github.com/sagernet/sing-quic/@v/${SQ_VER}.zip" \
@@ -312,8 +316,14 @@ jobs:
           BT=$ANDROID_SDK_ROOT/build-tools/36.0.0
 
           echo "--- signing (both variants must match) ---"
-          $BT/apksigner verify --print-certs "$REL" | grep -E 'SHA-256 digest' | head -1
-          $BT/apksigner verify --print-certs "$DBG" | grep -E 'SHA-256 digest' | head -1
+          SIG_REL="$($BT/apksigner verify --print-certs "$REL" | grep -E 'SHA-256 digest' | head -1)"
+          SIG_DBG="$($BT/apksigner verify --print-certs "$DBG" | grep -E 'SHA-256 digest' | head -1)"
+          echo "release: $SIG_REL"
+          echo "debug  : $SIG_DBG"
+          if [ -z "$SIG_REL" ] || [ -z "$SIG_DBG" ] || [ "$SIG_REL" != "$SIG_DBG" ]; then
+            echo "ERROR: signing SHA-256 mismatch between release and debug APKs"
+            exit 1
+          fi
 
           echo "--- release must NOT be debuggable ---"
           if $BT/aapt2 dump badging "$REL" | grep -q 'application-debuggable'; then
@@ -321,11 +331,12 @@ jobs:
           fi
           echo "ok: no application-debuggable"
 
-          echo "--- debug should still be debuggable (DEBUG logging) ---"
+          echo "--- debug must stay debuggable (DEBUG logging) ---"
           if $BT/aapt2 dump badging "$DBG" | grep -q 'application-debuggable'; then
             echo "ok: debug variant keeps DEBUG logging"
           else
-            echo "WARN: debug variant lost the debuggable flag"
+            echo "ERROR: debug variant lost the debuggable flag"
+            exit 1
           fi
 
           echo "--- gomobile bridge symbols survived R8 ---"

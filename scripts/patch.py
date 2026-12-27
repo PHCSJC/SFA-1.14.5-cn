@@ -128,16 +128,16 @@ edit(
     private fun scheduleRuleSetUpdate() {
         if (GeoIPRuleSet.isUpdateDue()) {
             GlobalScope.launch(Dispatchers.IO) {
-                GeoIPRuleSet.update()
-                    .onSuccess { Log.i(TAG, "geoip rule-set updated: $it bytes") }
-                    .onFailure { Log.w(TAG, "geoip rule-set update failed: ${it.message}") }
+                GeoIPRuleSet.updateIfDue()
+                    ?.onSuccess { Log.i(TAG, "geoip rule-set updated: $it bytes") }
+                    ?.onFailure { Log.w(TAG, "geoip rule-set update failed: ${it.message}") }
             }
         }
         if (GfwListRuleSet.isUpdateDue()) {
             GlobalScope.launch(Dispatchers.IO) {
-                GfwListRuleSet.update()
-                    .onSuccess { Log.i(TAG, "gfwlist rule-set updated: $it bytes") }
-                    .onFailure { Log.w(TAG, "gfwlist rule-set update failed: ${it.message}") }
+                GfwListRuleSet.updateIfDue()
+                    ?.onSuccess { Log.i(TAG, "gfwlist rule-set updated: $it bytes") }
+                    ?.onFailure { Log.w(TAG, "gfwlist rule-set update failed: ${it.message}") }
             }
         }
     }
@@ -158,12 +158,14 @@ edit(
         var geoipPath = ""
         var gfwPath = ""
         try {
-            geoipPath = GeoIPRuleSet.ensureInstalled().absolutePath
+            GeoIPRuleSet.ensureInstalled()
+            geoipPath = GeoIPRuleSet.profilePath()
         } catch (e: Exception) {
             Log.w(TAG, "geoip rule-set unavailable, profile keeps its own reference", e)
         }
         try {
-            gfwPath = GfwListRuleSet.ensureInstalled().absolutePath
+            GfwListRuleSet.ensureInstalled()
+            gfwPath = GfwListRuleSet.profilePath()
         } catch (e: Exception) {
             Log.w(TAG, "gfwlist rule-set unavailable, profile keeps its own reference", e)
         }
@@ -172,7 +174,7 @@ edit(
             TAG,
             "ruleset inject: geoip=$geoipPath(${GeoIPRuleSet.size()}) " +
                 "gfw=$gfwPath(${GfwListRuleSet.size()}) " +
-                "in=${rawContent.length} out=${injected.length} changed=${injected !== rawContent}",
+                "in=${rawContent.length} out=${injected.length} changed=${injected != rawContent}",
         )
         return injected
     }
@@ -215,29 +217,6 @@ edit(
 
 edit(
     "app/src/main/java/io/nekohasekai/sfa/bg/BoxService.kt",
-    '''    suspend fun serviceReload0() {
-        val selectedProfileId = Settings.selectedProfile''',
-    '''    suspend fun serviceReload0() {
-        // A config containing a tun inbound cannot be hot-reloaded in place:
-        // startOrReloadService() tears down the old core and asks the platform
-        // for a new tunnel via OpenTun, which overwrites `fileDescriptor`
-        // without closing the previous one. The orphaned fd keeps its read loop
-        // draining the interface while its outbounds are already gone, so every
-        // connection is RST or times out and the new tunnel never sees traffic.
-        // Close the old tunnel first, exactly like serviceStop()/stopService().
-        val staleTun = fileDescriptor
-        if (staleTun != null) {
-            runCatching { staleTun.close() }
-                .onFailure { commandServer.setError("android: close stale tun: ${it.message}") }
-            fileDescriptor = null
-        }
-
-        val selectedProfileId = Settings.selectedProfile''',
-    "close the stale tun fd before reload",
-)
-
-edit(
-    "app/src/main/java/io/nekohasekai/sfa/bg/BoxService.kt",
     '''        val content = File(profile.typed.path).readText()
         if (content.isBlank()) {
             stopAndAlert(Alert.EmptyConfiguration)
@@ -250,8 +229,18 @@ edit(
             return
         }
         val content = prepareContent(rawContent)
-        lastProfileName = profile.name''',
-    "rewrite the profile in serviceReload0",
+        lastProfileName = profile.name
+
+        // Close any previous tun fd only AFTER the new config has been read
+        // and prepared, so an unreadable/missing profile cannot tear down the
+        // live tunnel prematurely.
+        val staleTun = fileDescriptor
+        if (staleTun != null) {
+            runCatching { staleTun.close() }
+                .onFailure { commandServer.setError("android: close stale tun: ${it.message}") }
+            fileDescriptor = null
+        }''',
+    "rewrite the profile and close stale tun fd before startOrReloadService",
 )
 
 # ----------------------------------------------------------- Navigation.kt
@@ -409,11 +398,13 @@ edit(
                 var geoipPath = ""
                 var gfwPath = ""
                 try {
-                    geoipPath = GeoIPRuleSet.ensureInstalled().absolutePath
+                    GeoIPRuleSet.ensureInstalled()
+                    geoipPath = GeoIPRuleSet.profilePath()
                 } catch (_: Exception) {
                 }
                 try {
-                    gfwPath = GfwListRuleSet.ensureInstalled().absolutePath
+                    GfwListRuleSet.ensureInstalled()
+                    gfwPath = GfwListRuleSet.profilePath()
                 } catch (_: Exception) {
                 }
                 GeoIPProfileInjector.inject(jsonContent, geoipPath, gfwPath)

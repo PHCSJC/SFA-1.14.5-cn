@@ -38,28 +38,14 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import io.nekohasekai.sfa.compose.topbar.LocalScaffoldPadding
 import io.nekohasekai.sfa.compose.topbar.OverrideTopBar
-import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.geoip.GfwListRuleSet
 import io.nekohasekai.sfa.geoip.GeoIPRuleSet
 import io.nekohasekai.sfa.geoip.RuleSetStore
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/**
- * Settings page for the two rule-sets bundled in the APK.
- *
- * `China IP` (`geoip-cn`) decides "resolved to a domestic address -> connect
- * directly". `Blocked domains` (`gfwlist`) decides "this hostname is blocked ->
- * go through the proxy without even resolving it locally".
- *
- * Both behave identically here: show the current data, allow a manual refresh,
- * allow resetting to the bundled copy, and toggle scheduled updates. A failed
- * refresh is reported inline and leaves the previous data in place.
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GeoIPSettingsScreen(navController: NavController) {
@@ -127,6 +113,7 @@ private fun RuleSetCard(
 ) {
     var busy by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("") }
+    var statusIsError by remember { mutableStateOf(false) }
     var lastError by remember { mutableStateOf(store.lastErrorValue) }
     var sizeBytes by remember { mutableStateOf(store.size()) }
     var lastUpdate by remember { mutableStateOf(store.lastUpdateValue) }
@@ -196,10 +183,7 @@ private fun RuleSetCard(
                         checked = autoUpdate,
                         onCheckedChange = { enabled ->
                             autoUpdate = enabled
-                            when (store) {
-                                GeoIPRuleSet -> Settings.geoipAutoUpdateEnabled = enabled
-                                GfwListRuleSet -> Settings.gfwAutoUpdateEnabled = enabled
-                            }
+                            store.setAutoUpdateEnabled(enabled)
                         },
                     )
                 },
@@ -215,10 +199,7 @@ private fun RuleSetCard(
                     OutlinedButton(
                         onClick = {
                             intervalHours = hours
-                            when (store) {
-                                GeoIPRuleSet -> Settings.geoipUpdateIntervalHours = hours
-                                GfwListRuleSet -> Settings.gfwUpdateIntervalHours = hours
-                            }
+                            store.setUpdateIntervalHours(hours)
                         },
                         enabled = autoUpdate && !busy,
                     ) {
@@ -240,13 +221,20 @@ private fun RuleSetCard(
                     onClick = {
                         scope.launch {
                             busy = true
+                            statusIsError = false
                             statusText = "downloading…"
                             val result = store.update()
                             refreshUi()
                             busy = false
-                            statusText = result.fold(
-                                onSuccess = { "updated (${it / 1024} KB)" },
-                                onFailure = { "failed: ${it.message}" },
+                            result.fold(
+                                onSuccess = {
+                                    statusIsError = false
+                                    statusText = "updated (${it / 1024} KB)"
+                                },
+                                onFailure = {
+                                    statusIsError = true
+                                    statusText = "failed: ${it.message}"
+                                },
                             )
                         }
                     },
@@ -259,16 +247,21 @@ private fun RuleSetCard(
                     onClick = {
                         scope.launch {
                             busy = true
+                            statusIsError = false
                             statusText = "restoring bundled data…"
-                            withContext(Dispatchers.IO) {
-                                runCatching {
-                                    store.file.delete()
-                                    store.ensureInstalled()
-                                }
-                            }
+                            val result = store.resetToBundled()
                             refreshUi()
                             busy = false
-                            statusText = "bundled data restored"
+                            result.fold(
+                                onSuccess = {
+                                    statusIsError = false
+                                    statusText = "bundled data restored (${it / 1024} KB)"
+                                },
+                                onFailure = {
+                                    statusIsError = true
+                                    statusText = "reset failed: ${it.message}"
+                                },
+                            )
                         }
                     },
                     enabled = !busy,
@@ -282,7 +275,7 @@ private fun RuleSetCard(
                     statusText,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                     style = MaterialTheme.typography.bodyMedium,
-                    color = if (lastError.isEmpty()) {
+                    color = if (!statusIsError) {
                         MaterialTheme.colorScheme.primary
                     } else {
                         MaterialTheme.colorScheme.error

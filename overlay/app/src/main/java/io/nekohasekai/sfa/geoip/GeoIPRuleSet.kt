@@ -4,56 +4,35 @@ import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.constant.Path
 import io.nekohasekai.sfa.database.Settings
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 /**
  * A rule-set that ships inside the APK and can be refreshed from upstream.
  *
- * Two instances exist, created at the bottom of this file:
+ * Files live in libbox's working directory (`getExternalFilesDir(null)`), so
+ * profiles can reference them by bare file name (`geoip-cn.srs`, `gfwlist.srs`).
+ * If external storage is unavailable and the store falls back to `filesDir`,
+ * [profilePath] returns the full absolute path instead.
  *
- *   [GeoIPRuleSet]   `geoip-cn.srs` - China IPv4 ranges, built by
- *                    PHCSJC/sing-geoip-cn from five public sources.
- *   [GfwListRuleSet] `gfwlist.srs`  - blocked domains, built by
- *                    PHCSJC/sing-gfwlist from gfwlist's AutoProxy rules.
- *
- * They are the same kind of object from the app's point of view, so all the
- * extract / download / validate / schedule logic lives here once. Only the
- * file name, asset name, upstream URL and the settings rows differ, and those
- * are supplied per instance.
- *
- * Design notes that apply to both
- * -------------------------------
- *  - The bundled asset is the *fallback*. A failed download never deletes the
- *    existing file, so the previously working rule-set stays in place.
- *  - Extraction and download both write to a temporary file and rename it into
- *    position, so a crash mid-write cannot leave a truncated .srs behind.
- *  - A .srs file is only accepted when it starts with the sing-box SRS magic
- *    bytes; an HTML error page or a redirect body is rejected.
- *  - The file lives in the app's private `files/rules` directory, so a profile
- *    can reference it as `{"type":"local","path":".../rules/<name>.srs"}`.
+ * All filesystem mutations are serialised by [ioMutex] so start-up updates,
+ * manual refreshes, and resets never race on temporary files.
  */
 class RuleSetStore(
     /** Human-readable name, used by the settings screen. */
     val displayName: String,
-    /** File name inside `files/rules`, e.g. `gfwlist.srs`. */
+    /** File name inside [directory], e.g. `gfwlist.srs`. */
     val fileName: String,
     /** Asset name inside the APK, usually identical to [fileName]. */
     val assetName: String,
     /** Upstream URL used when the caller passes no override. */
     val defaultUrl: String,
-    /**
-     * Extra URLs tried, in order, when [defaultUrl] fails.
-     *
-     * Why this is needed: the app excludes itself from its own VPN (see the
-     * note in BoxService), so the updater's sockets go out over the physical
-     * interface. `raw.githubusercontent.com` is not reachable that way from
-     * mainland China, so every update failed with `timeout` even though the
-     * proxy itself was working. The mirrors below serve the same bytes over
-     * hosts that do resolve.
-     */
+    /** Extra mirror URLs tried in order when [defaultUrl] fails. */
     val mirrorUrls: List<String>,
     private val autoUpdate: () -> Boolean,
     private val intervalHours: () -> Int,
@@ -70,25 +49,29 @@ class RuleSetStore(
     /** sing-box binary rule-set magic: "SRS". */
     private val srsMagic = byteArrayOf(0x53, 0x52, 0x53)
 
+    /** Serialises extract / download / reset on this rule-set's files. */
+    private val ioMutex = Mutex()
+
     /**
      * Where the rule-set files live.
-     *
-     * This must be libbox's *working directory*, not the app's internal
-     * `filesDir`, because a profile now references the rule-sets by bare file
-     * name (`"path": "gfwlist.srs"`) and sing-box resolves a relative path as
-     * `filemanager.BasePath(ctx, path)`, whose base is `sWorkingPath` —
-     * which SFA sets to `getExternalFilesDir(null)` in `Application`.
-     *
-     * Measured: the app already writes `cache.db`, `CrashReport-Application.log`
-     * and `PlatformMetadata-Application.json` into that same directory, so it is
-     * writable and reachable by the core without any extra permission.
+     * Prefers libbox's working directory (`getExternalFilesDir(null)`).
      */
     val directory: File
         get() = Application.application.getExternalFilesDir(null)
             ?: Application.application.filesDir
 
+    private fun isInWorkingDir(): Boolean =
+        Application.application.getExternalFilesDir(null) != null
+
     val file: File
         get() = File(directory, fileName)
+
+    /**
+     * Path written into the profile JSON: bare file name when stored in
+     * libbox's working directory, or absolute path when fallen back to
+     * internal `filesDir`.
+     */
+    fun profilePath(): String = if (isInWorkingDir()) fileName else file.absolutePath
 
     fun exists(): Boolean = file.isFile && file.length() > 0
 
@@ -103,40 +86,60 @@ class RuleSetStore(
     fun setAutoUpdateEnabled(enabled: Boolean) = setAutoUpdate(enabled)
     fun setUpdateIntervalHours(hours: Int) = setIntervalHours(hours)
 
-    /**
-     * Where older builds kept the rule-sets: `filesDir/rules/`.
-     *
-     * That location cannot be used any more, because a relative `path` in a
-     * profile resolves against libbox's working directory, not `filesDir`. The
-     * file is migrated on first run so an already-updated rule-set is not
-     * replaced by the older copy bundled in the APK.
-     */
+    /** Legacy location used by older builds: `filesDir/rules/`. */
     private val legacyDirectory: File
         get() = File(Application.application.filesDir, "rules")
 
     /**
-     * Extracts the bundled asset when no usable rule-set is present yet.
-     * Safe to call on every service start: it is a no-op once the file exists.
+     * Ensures a valid rule-set file exists on disk.
+     *
+     * - Validates existing files with [looksLikeSrs] so a corrupted file is
+     *   healed automatically.
+     * - When running on the bundled copy (`lastUpdateValue == 0L`), refreshes
+     *   it if the APK asset changed after an app upgrade.
+     * - Never overwrites a valid remotely downloaded rule-set (`lastUpdateValue > 0L`).
      */
     suspend fun ensureInstalled(): File = withContext(Dispatchers.IO) {
-        val target = file
-        if (target.isFile && target.length() > 0) return@withContext target
+        ioMutex.withLock {
+            ensureInstalledLocked()
+        }
+    }
 
+    private fun ensureInstalledLocked(): File {
+        val target = file
         directory.mkdirs()
 
-        // Migrate from filesDir/rules before falling back to the bundled asset,
-        // so a rule-set the user already refreshed is not silently downgraded.
-        val legacy = File(legacyDirectory, fileName)
-        if (legacy.isFile && legacy.length() > 0 && looksLikeSrs(legacy)) {
-            runCatching {
-                legacy.copyTo(target, overwrite = true)
-                legacy.delete()
+        val targetValid = looksLikeSrs(target)
+        if (targetValid) {
+            if (lastUpdateValue > 0L) {
+                return target
+            }
+            // User is still on the bundled copy; check if an APK upgrade shipped
+            // a newer asset.
+            if (matchesBundledAsset(target)) {
+                return target
+            }
+        } else if (!target.exists()) {
+            // Migrate from legacy filesDir/rules before extracting the asset.
+            val legacy = File(legacyDirectory, fileName)
+            if (looksLikeSrs(legacy)) {
+                runCatching {
+                    val tmp = File(directory, "$fileName.migrate")
+                    legacy.copyTo(tmp, overwrite = true)
+                    if (tmp.renameTo(target)) {
+                        legacy.delete()
+                        return target
+                    }
+                    tmp.delete()
+                }
             }
         }
-        if (target.isFile && target.length() > 0 && looksLikeSrs(target)) {
-            return@withContext target
-        }
 
+        extractAssetLocked(target)
+        return target
+    }
+
+    private fun extractAssetLocked(target: File) {
         val tmp = File(directory, "$fileName.tmp")
         try {
             Application.application.assets.open(assetName).use { input ->
@@ -146,8 +149,7 @@ class RuleSetStore(
                 error("bundled $fileName is not a valid srs file")
             }
             if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
+                error("failed to move $tmp into $target")
             }
             setLastError("")
         } catch (e: Exception) {
@@ -155,19 +157,59 @@ class RuleSetStore(
             setLastError("extract: ${e.message}")
             throw e
         }
-        target
+    }
+
+    private fun matchesBundledAsset(target: File): Boolean = runCatching {
+        val assetBytes = Application.application.assets.open(assetName).use { it.readBytes() }
+        if (target.length() != assetBytes.size.toLong()) return@runCatching false
+        val fileHash = sha256(target.readBytes())
+        val assetHash = sha256(assetBytes)
+        fileHash.contentEquals(assetHash)
+    }.getOrDefault(false)
+
+    private fun sha256(bytes: ByteArray): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+
+    /**
+     * Restores the bundled APK asset, clearing remote update metadata.
+     * Errors are returned in [Result.failure] instead of swallowed.
+     */
+    suspend fun resetToBundled(): Result<Long> = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            runCatching {
+                directory.mkdirs()
+                val target = file
+                extractAssetLocked(target)
+                setLastUpdate(0L)
+                setLastVersion("")
+                setLastError("")
+                target.length()
+            }
+        }
+    }
+
+    /**
+     * Updates the rule-set only if [isUpdateDue] is still true once [ioMutex]
+     * is acquired (prevents duplicate downloads from rapid service restarts).
+     */
+    suspend fun updateIfDue(url: String = defaultUrl): Result<Long>? = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            if (!isUpdateDue()) return@withContext null
+            updateLocked(url)
+        }
     }
 
     /**
      * Downloads the latest rule-set, trying [defaultUrl] and then every entry
-     * of [mirrorUrls].
-     *
-     * On any failure the existing file is left untouched and the error is
-     * recorded, so callers keep running on the previous data. The returned
-     * error names every URL that was tried, because "timeout" alone does not
-     * tell the user whether the mirror list is also broken.
+     * of [mirrorUrls]. On failure the existing file is left untouched.
      */
     suspend fun update(url: String = defaultUrl): Result<Long> = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            updateLocked(url)
+        }
+    }
+
+    private fun updateLocked(url: String): Result<Long> {
         val candidates = (listOf(url) + mirrorUrls).distinct()
         val failures = mutableListOf<String>()
 
@@ -175,54 +217,59 @@ class RuleSetStore(
             val result = runCatching { download(candidate) }
             if (result.isSuccess) {
                 setLastUpdate(System.currentTimeMillis())
-                setLastVersion(readVersionFromUrl(candidate) ?: "")
+                // Keep the previously recorded version if the metadata request fails.
+                readVersionFromUrl(candidate)?.let { setLastVersion(it) }
                 setLastError("")
-                return@withContext Result.success(result.getOrThrow())
+                return Result.success(result.getOrThrow())
             }
             failures += "$candidate: ${result.exceptionOrNull()?.message}"
         }
 
         val message = failures.joinToString(" | ")
         setLastError(message)
-        Result.failure(IllegalStateException(message))
+        return Result.failure(IllegalStateException(message))
     }
 
-    /** One download attempt against a single URL. */
+    /** One download attempt against a single URL, replaced atomically via rename. */
     private fun download(url: String): Long {
         directory.mkdirs()
         val tmp = File(directory, "$fileName.download")
 
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 45_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "SFA-ruleset-updater")
-            setRequestProperty("Accept", "application/octet-stream")
-        }
-
         try {
-            val code = connection.responseCode
-            if (code != HttpURLConnection.HTTP_OK) {
-                error("HTTP $code")
+            val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 45_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "SFA-ruleset-updater")
+                setRequestProperty("Accept", "application/octet-stream")
             }
-            connection.inputStream.use { input ->
-                tmp.outputStream().use { output -> input.copyTo(output) }
+
+            try {
+                val code = connection.responseCode
+                if (code != HttpURLConnection.HTTP_OK) {
+                    error("HTTP $code")
+                }
+                connection.inputStream.use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output) }
+                }
+            } finally {
+                connection.disconnect()
             }
+
+            if (!looksLikeSrs(tmp)) {
+                error("not a valid srs rule-set")
+            }
+
+            val target = file
+            if (!tmp.renameTo(target)) {
+                error("failed to atomically replace $target")
+            }
+            return target.length()
         } finally {
-            connection.disconnect()
+            if (tmp.exists()) {
+                tmp.delete()
+            }
         }
-
-        if (!looksLikeSrs(tmp)) {
-            tmp.delete()
-            error("not a valid srs rule-set")
-        }
-
-        val target = file
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
-        }
-        return target.length()
     }
 
     /** Reads the sibling `version` file; purely informational, never fatal. */
@@ -236,7 +283,7 @@ class RuleSetStore(
         }
         try {
             if (connection.responseCode != HttpURLConnection.HTTP_OK) return@runCatching null
-            connection.inputStream.bufferedReader().readText().trim().take(64)
+            connection.inputStream.bufferedReader().readText().trim().take(64).ifEmpty { null }
         } finally {
             connection.disconnect()
         }
@@ -245,14 +292,23 @@ class RuleSetStore(
     private fun looksLikeSrs(f: File): Boolean {
         if (!f.isFile || f.length() < 16) return false
         val head = ByteArray(srsMagic.size)
-        f.inputStream().use { it.read(head) }
-        return head.contentEquals(srsMagic)
+        return runCatching {
+            f.inputStream().use { input ->
+                var readTotal = 0
+                while (readTotal < head.size) {
+                    val n = input.read(head, readTotal, head.size - readTotal)
+                    if (n <= 0) return@runCatching false
+                    readTotal += n
+                }
+                head.contentEquals(srsMagic)
+            }
+        }.getOrDefault(false)
     }
 
     /** True when auto-update is due according to the stored interval. */
     fun isUpdateDue(): Boolean {
         if (!autoUpdateEnabled) return false
-        if (!exists()) return true
+        if (!looksLikeSrs(file)) return true
         val intervalMs = updateIntervalHours * 3_600_000L
         if (intervalMs <= 0L) return false
         val last = lastUpdateValue
@@ -260,10 +316,6 @@ class RuleSetStore(
     }
 }
 
-/**
- * China IPv4 rule-set, referenced from profiles as `geoip-cn`.
- * Upstream: https://github.com/PHCSJC/sing-geoip-cn
- */
 val GeoIPRuleSet = RuleSetStore(
     displayName = "China IP",
     fileName = Path.GEOIP_RULESET_FILE,
@@ -285,14 +337,6 @@ val GeoIPRuleSet = RuleSetStore(
     setLastError = { Settings.geoipLastError = it },
 )
 
-/**
- * Blocked-domain rule-set, referenced from profiles as `gfwlist`.
- * Upstream: https://github.com/PHCSJC/sing-gfwlist
- *
- * This one is a *domain* rule-set, not an IP one: a profile puts it in a rule
- * that sends the match straight to the proxy, before the `resolve` action, so
- * those names never need to be resolved through the local DNS at all.
- */
 val GfwListRuleSet = RuleSetStore(
     displayName = "Blocked domains",
     fileName = Path.GFW_RULESET_FILE,

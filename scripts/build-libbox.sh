@@ -10,10 +10,9 @@
 #   with_quic   both hysteria families are QUIC transports. This tag registers
 #               hysteria, hysteria2 and tuic together (see include/quic.go);
 #               there is no per-protocol tag, so tuic comes along for free.
-#   with_gvisor the tun inbound needs a userspace TCP/IP stack. `system` and
-#               `mixed` both break on this device once the app excludes itself
-#               from the VPN (see the SFA customisation notes), so gvisor is
-#               mandatory rather than optional.
+#   with_gvisor keeps gVisor available for profiles that explicitly select
+#               `stack: gvisor` as well as sing-box default `mixed` (which
+#               routes UDP through gVisor when with_gvisor is enabled).
 #
 # Why NOT the other tags
 # ----------------------

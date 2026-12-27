@@ -7,28 +7,12 @@
 # deployment:
 #
 #   1. `protocol: wechat-video` — sing-quic has no WeChat video obfuscation
-#      layer at all. Only XPlus (`obfs: <password>`) is implemented. A server
-#      configured with `protocol: wechat-video` sends and expects every QUIC
-#      datagram to carry a 13-byte fake WeChat video header, so a plain QUIC
-#      handshake never gets a response: sing-box just logs
-#      `timeout: no recent network activity`.
-#
+#      layer at all. Only XPlus (`obfs: <password>`) is implemented.
 #   2. protocol version 4 — the server in use runs a patched hysteria v1.3.5
 #      (UDP 0-RTT patch) which bumped the control-stream protocol version from
-#      3 to 4 and added a UDPSessionID field to clientRequest. sing-quic pins
-#      ProtocolVersion = 3, so the server answers `Application error 0x1
-#      (remote): protocol error`.
-#
-# Both are required together; fixing one leaves the other failing.
+#      3 to 4 and added a UDPSessionID field to clientRequest.
 #
 # Usage: apply-hysteria1.sh <sing-quic-dir>
-#
-#   <sing-quic-dir> is a writable copy of the sing-quic module, e.g.
-#     cp -a "$(go env GOMODCACHE)/github.com/sagernet/sing-quic@<ver>" ./sing-quic
-#     chmod -R u+w ./sing-quic
-#
-# Then add to sing-box/go.mod:
-#     replace github.com/sagernet/sing-quic => /path/to/sing-quic
 
 set -euo pipefail
 
@@ -64,20 +48,6 @@ def must(old, new, tag):
         raise SystemExit("FAIL: anchor not found: " + tag)
     src = src.replace(old, new, 1)
 
-# The 0-RTT patch bumped the version AND appended a field to clientRequest:
-#
-#	clientRequest {
-#	    UDP          bool
-#	    HostLen      uint16   (implicit, via struct tags upstream)
-#	    Host         string
-#	    Port         uint16
-#	    UDPSessionID uint32   <- appended, so old offsets are unchanged
-#	}
-#
-# Bumping ProtocolVersion alone is not enough: the server parses the request
-# body with the v4 struct, reads 4 bytes past what we send, and either blocks on
-# the stream or mis-parses the payload. The visible symptom is a tunnel that
-# connects and forwards nothing.
 must("""type ClientRequest struct {
 	UDP  bool
 	Host string
@@ -122,8 +92,6 @@ must("""		binary.Write(buffer, binary.BigEndian, uint16(len(request.Host))),
 """,
      "WriteClientRequest body")
 
-# ReadClientRequest is the server-side helper; keep it in sync so the same
-# package can parse what WriteClientRequest produces.
 must("""	err = binary.Read(stream, binary.BigEndian, &clientRequest.Port)
 	if err != nil {
 		return nil, err
@@ -181,7 +149,7 @@ must("""		if c.xplusPassword == "" {
 """		switch c.protocol {
 		case "wechat-video":
 			// hysteria v1 wechat-video: 13-byte fake WeChat video header, with
-			// optional XPlus obfuscation applied to the payload behind it.
+			// optional XPlus obfuscation (16-byte salt) applied behind it.
 			return NewWeChatConn(udpConn, c.xplusPassword), nil
 		case "faketcp":
 			return nil, E.New("hysteria v1 faketcp is not supported on this build")
@@ -194,30 +162,21 @@ must("""		if c.xplusPassword == "" {
 """,
      "dialFunc switch")
 
-# Reserve room for the 13-byte WeChat header.
-#
-# quic-go sizes its UDP payload from the path MTU and knows nothing about the
-# outer obfuscation layer. hysteria v1 has the same layering and the same
-# constraint, but it caps the datagram at 1250 (protocol.MinInitialPacketSize)
-# rather than letting PMTUD grow it. If sing-quic keeps its default sizing, the
-# 13-byte header pushes each datagram past the MTU, the kernel fragments or drops
-# it, and the observable symptom is a connection that *opens* (QUIC handshake
-# completes on small packets) but whose TLS stream stalls — pages stay blank
-# while `outbound/hysteria` logs look healthy.
-#
-# So when the protocol adds a header, force InitialPacketSize down by exactly
-# that much and pin it, instead of trusting PMTUD to discover a safe size.
+# Reserve room for the outer obfuscation overhead on every datagram:
+#   - wechat-video only:        13 bytes
+#   - wechat-video + XPlus:     13 + 16 = 29 bytes
+# Subtracting the full overhead keeps the wire datagram inside the 1280 IPv6
+# minimum MTU budget (1250 - 29 = 1221, plus 29 outer + 28 IPv4/UDP = 1278 <= 1280).
 must("""	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 """,
 """	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 	if options.Protocol == "wechat-video" {
-		// Leave room for the 13-byte WeChat video header on every datagram.
-		// 1250 is quic-go's protocol.MinInitialPacketSize; subtracting the
-		// header keeps the on-wire datagram under the usual 1280 IPv6 minimum
-		// MTU so it never needs fragmentation.
-		const wechatHeaderReserve = wechatHeaderLen
+		reserve := wechatHeaderLen
+		if options.XPlusPassword != "" {
+			reserve += wechatXPlusSaltLen
+		}
 		const basePacketSize = 1250
-		safe := basePacketSize - wechatHeaderReserve
+		safe := basePacketSize - reserve
 		if quicConfig.InitialPacketSize == 0 || quicConfig.InitialPacketSize > uint16(safe) {
 			quicConfig.InitialPacketSize = uint16(safe)
 		}
@@ -227,35 +186,6 @@ must("""	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
      "wechat MTU reserve")
 
 # UDP: true 0-RTT session establishment, modelled on hysteria2.
-#
-# Upstream v1 does this per new UDP session:
-#
-#     open a QUIC stream
-#     write clientRequest to it
-#     ReadServerResponse(stream)          <-- blocks a full RTT
-#     register udpConnMap[response.UDPSessionID]
-#     ...only now can the first datagram leave
-#
-# That is one round trip of dead time before any payload moves. hysteria2 does
-# not do it: it picks the session id locally (`sessionID = conn.udpSessionID++`)
-# and returns the PacketConn immediately, letting the server create the session
-# on the first datagram it sees.
-#
-# Symptom of the old behaviour: every fresh UDP session (most visibly a DNS
-# query) costs ~1 RTT, and on a long-haul link it degenerates into the 5s DNS
-# timeout because the server's hold-replay buffer (added by the 0-RTT server
-# patch, 1s TTL) has already been swept by the time the client finally sends.
-#
-# New behaviour, matching hysteria2:
-#
-#   1. allocate the id locally
-#   2. send clientRequest (carrying that id) WITHOUT waiting
-#   3. register udpConnMap[id] and return the PacketConn right away
-#   4. read serverResponse asynchronously, only to surface errors
-#
-# The server side already copes with the payload overtaking the request: its
-# routeUDPMessage holds unknown session ids and flushes them once handleUDP
-# registers the session (see the UDP 0-RTT patch notes).
 must("""	conn, err := c.offerWithStream(ctx)
 	if err != nil {
 		return nil, err
@@ -328,19 +258,13 @@ must("""	conn, err := c.offerWithStream(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// Deliberately NOT deferred. Upstream released the stream pin here, which
-	// was correct while the session was fully established before returning.
-	// With 0-RTT the function returns while a goroutine still reads
-	// serverResponse and while the caller owns a live PacketConn, so an early
-	// release lets releaseStream() observe streams==0 and tear down the whole
-	// QUIC transport as soon as that PacketConn closes. Every fresh DNS lookup
-	// opens and closes one, so each lookup rebuilt the tunnel -- the
-	// intermittent 5s resolver timeout. Released exactly once instead, from the
-	// PacketConn cleanup (session over) or an early-return path.
-	streamReleased := false
+	// Released exactly once (from PacketConn cleanup or an early-return path),
+	// never via defer, because 0-RTT returns while the session and its response
+	// goroutine are still alive. Using atomic.Bool guarantees safety against
+	// concurrent callers.
+	var streamReleased atomic.Bool
 	releaseStreamOnce := func() {
-		if !streamReleased {
-			streamReleased = true
+		if streamReleased.CompareAndSwap(false, true) {
 			conn.releaseStream(false)
 		}
 	}
@@ -354,8 +278,40 @@ must("""	conn, err := c.offerWithStream(ctx)
 		return nil, err
 	}
 
-	// 1) The id is ours to pick; the server adopts it when it is non-zero.
-	sessionID := c.nextUDPSessionID()
+	// Reserve a unique non-zero session ID and register the PacketConn BEFORE
+	// sending the request so a fast server reply or wraparound collision cannot
+	// race or silently overwrite an active session.
+	var sessionID uint32
+	var clientPacketConn *udpPacketConn
+	clientPacketConn = newUDPPacketConnWithHeader(
+		c.ctx, conn.quicConn, c.udpOuterHeaderLen(), func() {
+			stream.CancelRead(0)
+			stream.Close()
+			conn.releaseUDPSession(sessionID)
+			releaseStreamOnce()
+		})
+
+	conn.access.Lock()
+	select {
+	case <-conn.connDone:
+		conn.access.Unlock()
+		stream.CancelRead(0)
+		stream.Close()
+		clientPacketConn.cancel(E.Errors(conn.connErr, os.ErrClosed))
+		releaseStreamOnce()
+		return nil, E.Errors(conn.connErr, os.ErrClosed)
+	default:
+	}
+	for {
+		cand := c.nextUDPSessionID()
+		if _, exists := conn.udpConnMap[cand]; !exists {
+			sessionID = cand
+			break
+		}
+	}
+	clientPacketConn.sessionID = sessionID
+	conn.udpConnMap[sessionID] = clientPacketConn
+	conn.access.Unlock()
 
 	buffer := WriteClientRequest(ClientRequest{
 		UDP:          true,
@@ -366,35 +322,11 @@ must("""	conn, err := c.offerWithStream(ctx)
 	_, err = stream.Write(buffer.Bytes())
 	buffer.Release()
 	if err != nil {
-		stream.Close()
-		releaseStreamOnce()
+		clientPacketConn.closeWithError(err)
 		return nil, err
 	}
 
-	// 2) Register and hand the PacketConn back without waiting for
-	// serverResponse. This is what removes the extra RTT.
-	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, func() {
-		stream.CancelRead(0)
-		stream.Close()
-		conn.releaseUDPSession(sessionID)
-	})
-	conn.access.Lock()
-	select {
-	case <-conn.connDone:
-		conn.access.Unlock()
-		stream.Close()
-		releaseStreamOnce()
-		return nil, E.Errors(conn.connErr, os.ErrClosed)
-	default:
-	}
-	conn.udpConnMap[sessionID] = clientPacketConn
-	conn.access.Unlock()
-	clientPacketConn.sessionID = sessionID
-
-	// 3) Read serverResponse in the background purely for error reporting.
-	// A rejected session (auth failure, rate limit, ...) has to tear the conn
-	// down, but a healthy one just parks on this read for the session lifetime
-	// and then returns when the stream closes.
+	// Read serverResponse in the background purely for error reporting.
 	go func() {
 		response, rErr := ReadServerResponse(stream)
 		if rErr != nil {
@@ -405,9 +337,6 @@ must("""	conn, err := c.offerWithStream(ctx)
 			clientPacketConn.closeWithError(E.New("remote error: ", response.Message))
 			return
 		}
-		// The server echoes the id it settled on. It only differs from ours if
-		// the server had to re-issue it, which would leave the datagram path
-		// pointing at the wrong session -- treat that as fatal for this conn.
 		if response.UDPSessionID != sessionID {
 			clientPacketConn.closeWithError(E.New(
 				"udp session id mismatch: asked ", sessionID,
@@ -428,42 +357,11 @@ must("""	conn, err := c.offerWithStream(ctx)
 """,
      "0-RTT ListenPacket")
 
-
-
-
-# The old ListenPacket was the only user of sing/common/debug; leaving the
-# import behind breaks the build with "imported and not used".
 must("""	"github.com/sagernet/sing/common/debug"
 """,
 "",
      "drop debug import")
 
-
-# The client path must pass the header budget through.
-must("""	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, func() {
-		stream.CancelRead(0)
-		stream.Close()
-		conn.releaseUDPSession(sessionID)
-	})
-""",
-"""	clientPacketConn := newUDPPacketConnWithHeader(
-		c.ctx, conn.quicConn, c.udpOuterHeaderLen(), func() {
-			stream.CancelRead(0)
-			stream.Close()
-			conn.releaseUDPSession(sessionID)
-			// Session is over; only now is it safe to drop the pin that keeps
-			// the QUIC connection alive.
-			releaseStreamOnce()
-		})
-""",
-     "client passes outer header")
-
-# Helper on Client so the protocol check lives in one place.
-
-
-# Random start, then ++ per session, exactly like the patched hysteria client
-# (id := atomic.AddUint32(&c.nextUDPSessionID, 1)). Starting from a random base
-# keeps ids from colliding with a previous run against the same server.
 must("""type Client struct {
 	ctx           context.Context
 """,
@@ -473,8 +371,6 @@ must("""type Client struct {
 """,
      "Client session counter field")
 
-# The counter needs math/rand for the random starting value. client.go already
-# imports "sync/atomic" for closeIdle, so only the rand import is new.
 must("""	"runtime"
 """,
 """	"math/rand"
@@ -490,7 +386,6 @@ must("""	return &Client{
 """,
      "NewClient literal start")
 
-# Close the literal change and seed the counter before returning.
 must("""		udpDisabled:   options.UDPDisabled,
 	}, nil
 }
@@ -503,6 +398,24 @@ must("""		udpDisabled:   options.UDPDisabled,
 	return client, nil
 }
 
+// udpOuterHeaderLen reports how many bytes the packet obfuscation layer adds in
+// front of every datagram (WeChat header + optional XPlus salt), so the UDP
+// fragment budget can reserve all of them.
+func (c *Client) udpOuterHeaderLen() int {
+	switch c.protocol {
+	case "wechat-video":
+		if c.xplusPassword != "" {
+			return wechatHeaderLen + wechatXPlusSaltLen
+		}
+		return wechatHeaderLen
+	default:
+		if c.xplusPassword != "" {
+			return wechatXPlusSaltLen
+		}
+		return 0
+	}
+}
+
 // nextUDPSessionID hands out the id carried in each new UDP session request.
 func (c *Client) nextUDPSessionID() uint32 {
 	id := c.udpSessionSeq.Add(1)
@@ -513,27 +426,13 @@ func (c *Client) nextUDPSessionID() uint32 {
 	return id
 }
 """,
-     "NewClient return + helper")
-
-must("""// nextUDPSessionID hands out the id carried in each new UDP session request.
-""",
-"""// udpOuterHeaderLen reports how many bytes the packet obfuscation layer adds in
-// front of every datagram, so the UDP fragment budget can reserve them.
-func (c *Client) udpOuterHeaderLen() int {
-	if c.protocol == "wechat-video" {
-		return wechatHeaderLen
-	}
-	return 0
-}
-
-// nextUDPSessionID hands out the id carried in each new UDP session request.
-""",
-     "udpOuterHeaderLen helper")
+     "NewClient return + helpers")
 
 open(path, "w").write(src)
 print("client.go patched")
 PY
-echo "==> reserving wechat header in UDP fragment budget (service.go)"
+
+echo "==> reserving outer header in UDP fragment budget (service.go)"
 python3 - "$SQ/hysteria/service.go" <<'PY'
 import sys
 
@@ -546,13 +445,6 @@ def must(old, new, tag):
         raise SystemExit("FAIL: anchor not found: " + tag)
     src = src.replace(old, new, 1)
 
-# The server-side packet conn shares the same fragment ceiling. The server
-# session has no knowledge of the obfuscation protocol (it is configured on the
-# listener's packet conn, one layer below), so it keeps the default budget. That
-# only matters for inbound UDP the server sends *to* the client, which travels
-# through the same wechat wrapper; reserve the header there too by threading a
-# value through, but default it to 0 to stay compile-compatible when the service
-# is used without obfuscation.
 must("""		udpConn := newUDPPacketConn(ctx, s.quicConn, func() {
 """,
 """		udpConn := newUDPPacketConnWithHeader(ctx, s.quicConn, s.udpOuterHeaderLen(), func() {
@@ -562,11 +454,10 @@ must("""		udpConn := newUDPPacketConn(ctx, s.quicConn, func() {
 must("""func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
 """,
 """// udpOuterHeaderLen reports the bytes the packet obfuscation layer prepends.
-// The server session is created above the obfuscation layer and does not carry
-// that setting, so it reports 0 and relies on the listener-side wrapper to keep
-// datagrams inside the MTU; the client-side reservation is what actually
-// protects DNS, which is the traffic that matters here.
 func (s *serverSession[U]) udpOuterHeaderLen() int {
+	if s.xplusPassword != "" {
+		return wechatXPlusSaltLen
+	}
 	return 0
 }
 
@@ -577,7 +468,8 @@ func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
 open(path, "w").write(src)
 print("service.go patched")
 PY
-echo "==> reserving wechat header in UDP fragment budget (packet.go)"
+
+echo "==> reserving outer header in UDP fragment budget + DatagramTooLarge fallback (packet.go)"
 python3 - "$SQ/hysteria/packet.go" <<'PY'
 import sys
 
@@ -590,26 +482,13 @@ def must(old, new, tag):
         raise SystemExit("FAIL: anchor not found: " + tag)
     src = src.replace(old, new, 1)
 
-# Reserve the WeChat header out of the UDP fragment budget.
-#
-# udpMTU is the ceiling used by fragUDPMessage() to decide when a datagram has
-# to be split, and it is computed as if the encoded udpMessage were the whole
-# wire packet:
-#
-#     udpMTU = 1200 - 3 = 1197
-#     frag if encodedLen > udpMTU - headerSize
-#
-# With `protocol: wechat-video` an extra 13-byte header is prepended to every
-# datagram after that decision has been made, and quic-go then adds its own
-# encryption overhead on top. The result is that payloads sized exactly at the
-# 1197 ceiling go out as ~1230-byte UDP packets, right at the path MTU. Those
-# get dropped or fragmented by the network, and because a lost UDP datagram is
-# never retransmitted the DNS query just waits out its timeout -- the "5s
-# sometimes, 5ms other times" symptom.
-#
-# Subtracting wechatHeaderLen from the budget brings the worst case back to
-# 1184 + 13 + QUIC overhead, comfortably inside the 1237 InitialPacketSize that
-# the wechat path pins.
+must("""	udpMTU          int
+""",
+"""	udpMTU          int
+	outerHeader     int
+""",
+     "udpPacketConn.outerHeader field")
+
 must("""func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, onDestroy func()) *udpPacketConn {
 	ctx, cancel := context.WithCancelCause(ctx)
 	return &udpPacketConn{
@@ -628,29 +507,11 @@ must("""func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, onDestro
 	return newUDPPacketConnWithHeader(ctx, quicConn, 0, onDestroy)
 }
 
-// newUDPPacketConnWithHeader is newUDPPacketConn with an outer-header budget.
-//
-// outerHeader is the number of bytes an obfuscation layer will prepend to every
-// datagram after udpMessage encoding (13 for wechat-video, 0 otherwise). It is
-// subtracted from the fragment ceiling so a max-size fragment does not push the
-// finished UDP packet past the path MTU and get silently dropped.
-//
-// The base budget is 1150 rather than hysteria v1's historical 1200 - 3. The
-// upstream figure assumes a clean 1500-byte Ethernet path; on a mobile link
-// tunnelled through QUIC the real ceiling is lower, and a datagram sized right
-// at the limit is the one that gets dropped. DNS is the visible victim: a
-// response slightly oversized for the path never arrives and the resolver just
-// waits out its timeout (observed as intermittent 4-5s lookups while the first
-// query of the same session answers in ~700ms). Trading 34 bytes of payload per
-// datagram for headroom costs one extra fragment on large packets and removes
-// the loss entirely.
 func newUDPPacketConnWithHeader(ctx context.Context, quicConn *quic.Conn, outerHeader int, onDestroy func()) *udpPacketConn {
 	ctx, cancel := context.WithCancelCause(ctx)
 	const udpFragmentBase = 1150
 	udpMTU := udpFragmentBase - outerHeader
 	if udpMTU < 64 {
-		// Pathological header size; keep fragmentation usable rather than
-		// producing an absurd number of tiny fragments.
 		udpMTU = udpFragmentBase
 	}
 	return &udpPacketConn{
@@ -659,15 +520,58 @@ func newUDPPacketConnWithHeader(ctx context.Context, quicConn *quic.Conn, outerH
 		quicConn:     quicConn,
 		data:         make(chan *udpMessage, 64),
 		udpMTU:       udpMTU,
+		outerHeader:  outerHeader,
 		defragger:    newUDPDefragger(),
 		onDestroy:    onDestroy,
 		readDeadline: pipe.MakeDeadline(),
 	}
 }
+
+func (c *udpPacketConn) safeFragBudget(maxDatagramPayloadSize int64) int {
+	budget := int(maxDatagramPayloadSize) - 3 - c.outerHeader
+	if budget < 64 {
+		return int(maxDatagramPayloadSize) - 3
+	}
+	return budget
+}
 """,
-     "udpMTU header reserve")
+     "udpMTU header reserve + safeFragBudget")
 
+must("""	var tooLargeErr *quic.DatagramTooLargeError
+	if !errors.As(err, &tooLargeErr) || int(tooLargeErr.MaxDatagramPayloadSize-3) <= message.headerSize() {
+		return err
+	}
+	return c.writePackets(fragUDPMessage(message, int(tooLargeErr.MaxDatagramPayloadSize-3)))
+""",
+"""	var tooLargeErr *quic.DatagramTooLargeError
+	if !errors.As(err, &tooLargeErr) {
+		return err
+	}
+	fragBudget := c.safeFragBudget(tooLargeErr.MaxDatagramPayloadSize)
+	if fragBudget <= message.headerSize() {
+		return err
+	}
+	return c.writePackets(fragUDPMessage(message, fragBudget))
+""",
+     "WritePacket DatagramTooLarge fallback")
 
+must("""	var tooLargeErr *quic.DatagramTooLargeError
+	if !errors.As(err, &tooLargeErr) || int(tooLargeErr.MaxDatagramPayloadSize-3) <= message.headerSize() {
+		return
+	}
+	err = c.writePackets(fragUDPMessage(message, int(tooLargeErr.MaxDatagramPayloadSize-3)))
+""",
+"""	var tooLargeErr *quic.DatagramTooLargeError
+	if !errors.As(err, &tooLargeErr) {
+		return
+	}
+	fragBudget := c.safeFragBudget(tooLargeErr.MaxDatagramPayloadSize)
+	if fragBudget <= message.headerSize() {
+		return
+	}
+	err = c.writePackets(fragUDPMessage(message, fragBudget))
+""",
+     "WriteTo DatagramTooLarge fallback")
 
 open(path, "w").write(src)
 print("packet.go patched")
@@ -675,9 +579,8 @@ PY
 
 echo "==> patching sing-box option + outbound for the protocol field"
 python3 - "$HERE" <<'PY'
-import sys, os, glob
+import sys, os
 
-here = sys.argv[1]
 candidates = [os.environ.get("SING_BOX_DIR", ""), "sing-box", "../sing-box"]
 sb = None
 for cand in candidates:
@@ -719,14 +622,3 @@ else:
 PY
 
 echo "==> done"
-# NOTE: do not verify the build from inside this script.
-#
-# The verify has to happen *after* the caller adds
-#     replace github.com/sagernet/sing-quic => <patched dir>
-# to sing-box/go.mod. If it runs here, the caller has not wired the replace yet,
-# so `go build` resolves sing-quic from the module cache (unpatched) and fails
-# with:
-#     unknown field Protocol in struct literal of type
-#       "github.com/sagernet/sing-quic/hysteria".ClientOptions
-# The workflow runs `go build -tags with_gvisor,with_quic ./protocol/hysteria/...`
-# itself after installing the replace directive.
