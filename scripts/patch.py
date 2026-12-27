@@ -243,6 +243,34 @@ edit(
     "rewrite the profile and close stale tun fd before startOrReloadService",
 )
 
+edit(
+    "app/src/main/java/io/nekohasekai/sfa/bg/BoxService.kt",
+    '''            if (!service.hasPermission(wifiPermission)) {
+                stopAndAlert(Alert.RequestLocationPermission)
+                return
+            }
+        }
+    }
+
+    override fun getSystemProxyStatus(): SystemProxyStatus? {''',
+    '''            if (!service.hasPermission(wifiPermission)) {
+                stopAndAlert(Alert.RequestLocationPermission)
+                return
+            }
+        }
+
+        // Update the ongoing foreground notification title after switching
+        // profiles on reload; upstream only updates `lastProfileName` in
+        // memory, leaving the status bar stuck on the previous profile name.
+        withContext(Dispatchers.Main) {
+            notification.show(lastProfileName, R.string.status_started)
+        }
+    }
+
+    override fun getSystemProxyStatus(): SystemProxyStatus? {''',
+    "refresh notification title after serviceReload0 switches profile",
+)
+
 # ----------------------------------------------------------- Navigation.kt
 edit(
     "app/src/main/java/io/nekohasekai/sfa/compose/navigation/Navigation.kt",
