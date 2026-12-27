@@ -1,16 +1,10 @@
 #!/usr/bin/env bash
-# Applies the hysteria v1 定制版 (wechat-video + protocol v4) support.
+# Applies the hysteria v1 定制版 (wechat-video + protocol v5 + 0-RTT + Cauchy RS FEC) support.
 #
-# Why this exists
-# ---------------
-# sing-box ships hysteria v1 outbound, but two things are missing for this
-# deployment:
-#
-#   1. `protocol: wechat-video` — sing-quic has no WeChat video obfuscation
-#      layer at all. Only XPlus (`obfs: <password>`) is implemented.
-#   2. protocol version 4 — the server in use runs a patched hysteria v1.3.5
-#      (UDP 0-RTT patch) which bumped the control-stream protocol version from
-#      3 to 4 and added a UDPSessionID field to clientRequest.
+# Matches PHCSJC/hysteria-1.3.5-0rtt:
+#   1. `protocol: wechat-video` — 13-byte fake WeChat video header (+ optional 16B XPlus salt).
+#   2. protocol version 5 — 0-RTT UDP session IDs (from v4) + systematic Cauchy RS
+#      FEC framing around every QUIC datagram (v5).
 #
 # Usage: apply-hysteria1.sh <sing-quic-dir>
 
@@ -28,14 +22,15 @@ fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-echo "==> copying wechat.go"
+echo "==> copying wechat.go and fec.go"
 cp "$HERE/wechat.go" "$SQ/hysteria/wechat.go"
+cp "$HERE/fec.go" "$SQ/hysteria/fec.go"
 
-echo "==> bumping hysteria v1 protocol version to 4"
-sed -i 's/ProtocolVersion        = 3/ProtocolVersion        = 4/' "$SQ/hysteria/protocol.go"
+echo "==> bumping hysteria v1 protocol version to 5"
+sed -i 's/ProtocolVersion        = 3/ProtocolVersion        = 5/' "$SQ/hysteria/protocol.go"
 grep -n 'ProtocolVersion        =' "$SQ/hysteria/protocol.go"
 
-echo "==> adding UDPSessionID to clientRequest (protocol v4 layout)"
+echo "==> adding UDPSessionID to clientRequest (protocol v4/v5 layout)"
 python3 - "$SQ/hysteria/protocol.go" <<'PY'
 import sys
 
@@ -75,7 +70,7 @@ must("""	requestLen += 1 // udp
 	requestLen += 2 // host len
 	requestLen += len(request.Host)
 	requestLen += 2 // port
-	requestLen += 4 // udp session id (protocol v4)
+	requestLen += 4 // udp session id (protocol v4/v5)
 """,
      "WriteClientRequest length")
 
@@ -116,7 +111,7 @@ open(path, "w").write(src)
 print("protocol.go patched")
 PY
 
-echo "==> wiring protocol selection into hysteria client"
+echo "==> wiring protocol selection, 0-RTT UDP, and v5 FEC into hysteria client"
 python3 - "$SQ/hysteria/client.go" <<'PY'
 import sys
 
@@ -148,8 +143,6 @@ must("""		if c.xplusPassword == "" {
 """,
 """		switch c.protocol {
 		case "wechat-video":
-			// hysteria v1 wechat-video: 13-byte fake WeChat video header, with
-			// optional XPlus obfuscation (16-byte salt) applied behind it.
 			return NewWeChatConn(udpConn, c.xplusPassword), nil
 		case "faketcp":
 			return nil, E.New("hysteria v1 faketcp is not supported on this build")
@@ -162,15 +155,11 @@ must("""		if c.xplusPassword == "" {
 """,
      "dialFunc switch")
 
-# Reserve room for the outer obfuscation overhead on every datagram:
-#   - wechat-video only:        13 bytes
-#   - wechat-video + XPlus:     13 + 16 = 29 bytes
-# Subtracting the full overhead keeps the wire datagram inside the 1280 IPv6
-# minimum MTU budget (1250 - 29 = 1221, plus 29 outer + 28 IPv4/UDP = 1278 <= 1280).
 must("""	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 """,
 """	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 	if options.Protocol == "wechat-video" {
+		// Reserve full outer overhead (13B WeChat header + optional 16B XPlus salt).
 		reserve := wechatHeaderLen
 		if options.XPlusPassword != "" {
 			reserve += wechatXPlusSaltLen
@@ -185,7 +174,58 @@ must("""	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 """,
      "wechat MTU reserve")
 
-# UDP: true 0-RTT session establishment, modelled on hysteria2.
+# Attach per-connection FEC encoder/decoder (protocolVersion 5)
+must("""	conn := &clientQUICConnection{
+		quicConn:    quicConn,
+		rawConn:     rawConn,
+		connDone:    make(chan struct{}),
+		udpDisabled: !(quicConn.ConnectionState().SupportsDatagrams.Local && quicConn.ConnectionState().SupportsDatagrams.Remote),
+		udpConnMap:  make(map[uint32]*udpPacketConn),
+		closeIdle:   &c.closeIdle,
+	}
+""",
+"""	conn := &clientQUICConnection{
+		quicConn:    quicConn,
+		rawConn:     rawConn,
+		connDone:    make(chan struct{}),
+		udpDisabled: !(quicConn.ConnectionState().SupportsDatagrams.Local && quicConn.ConnectionState().SupportsDatagrams.Remote),
+		udpConnMap:  make(map[uint32]*udpPacketConn),
+		closeIdle:   &c.closeIdle,
+		fecEnc:      newFECEncoder(quicConn.SendDatagram),
+	}
+""",
+     "init clientQUICConnection fecEnc")
+
+must("""	udpConnMap  map[uint32]*udpPacketConn
+	streams     int
+	closeIdle   *atomic.Bool
+}
+""",
+"""	udpConnMap  map[uint32]*udpPacketConn
+	streams     int
+	closeIdle   *atomic.Bool
+	fecEnc      *fecEncoder
+	fecDec      fecDecoder
+}
+""",
+     "clientQUICConnection fec fields")
+
+must("""func (c *clientQUICConnection) closeTransport() {
+	_ = c.quicConn.CloseWithError(0, "")
+	_ = c.rawConn.Close()
+}
+""",
+"""func (c *clientQUICConnection) closeTransport() {
+	if c.fecEnc != nil {
+		c.fecEnc.Close()
+	}
+	_ = c.quicConn.CloseWithError(0, "")
+	_ = c.rawConn.Close()
+}
+""",
+     "close fecEnc on closeTransport")
+
+# UDP: true 0-RTT session establishment + v5 FEC encoder
 must("""	conn, err := c.offerWithStream(ctx)
 	if err != nil {
 		return nil, err
@@ -258,10 +298,6 @@ must("""	conn, err := c.offerWithStream(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// Released exactly once (from PacketConn cleanup or an early-return path),
-	// never via defer, because 0-RTT returns while the session and its response
-	// goroutine are still alive. Using atomic.Bool guarantees safety against
-	// concurrent callers.
 	var streamReleased atomic.Bool
 	releaseStreamOnce := func() {
 		if streamReleased.CompareAndSwap(false, true) {
@@ -278,13 +314,10 @@ must("""	conn, err := c.offerWithStream(ctx)
 		return nil, err
 	}
 
-	// Reserve a unique non-zero session ID and register the PacketConn BEFORE
-	// sending the request so a fast server reply or wraparound collision cannot
-	// race or silently overwrite an active session.
 	var sessionID uint32
 	var clientPacketConn *udpPacketConn
-	clientPacketConn = newUDPPacketConnWithHeader(
-		c.ctx, conn.quicConn, c.udpOuterHeaderLen(), func() {
+	clientPacketConn = newUDPPacketConnWithHeaderAndFEC(
+		c.ctx, conn.quicConn, c.udpOuterHeaderLen(), conn.fecEnc, func() {
 			stream.CancelRead(0)
 			stream.Close()
 			conn.releaseUDPSession(sessionID)
@@ -326,7 +359,6 @@ must("""	conn, err := c.offerWithStream(ctx)
 		return nil, err
 	}
 
-	// Read serverResponse in the background purely for error reporting.
 	go func() {
 		response, rErr := ReadServerResponse(stream)
 		if rErr != nil {
@@ -355,7 +387,7 @@ must("""	conn, err := c.offerWithStream(ctx)
 	return clientPacketConn, nil
 }
 """,
-     "0-RTT ListenPacket")
+     "0-RTT ListenPacket with FEC")
 
 must("""	"github.com/sagernet/sing/common/debug"
 """,
@@ -398,9 +430,6 @@ must("""		udpDisabled:   options.UDPDisabled,
 	return client, nil
 }
 
-// udpOuterHeaderLen reports how many bytes the packet obfuscation layer adds in
-// front of every datagram (WeChat header + optional XPlus salt), so the UDP
-// fragment budget can reserve all of them.
 func (c *Client) udpOuterHeaderLen() int {
 	switch c.protocol {
 	case "wechat-video":
@@ -416,11 +445,9 @@ func (c *Client) udpOuterHeaderLen() int {
 	}
 }
 
-// nextUDPSessionID hands out the id carried in each new UDP session request.
 func (c *Client) nextUDPSessionID() uint32 {
 	id := c.udpSessionSeq.Add(1)
 	if id == 0 {
-		// 0 means "server assigns it" in the patched protocol; skip it.
 		id = c.udpSessionSeq.Add(1)
 	}
 	return id
@@ -430,6 +457,45 @@ func (c *Client) nextUDPSessionID() uint32 {
 
 open(path, "w").write(src)
 print("client.go patched")
+PY
+
+echo "==> wiring v5 FEC decoder into client_packet.go"
+python3 - "$SQ/hysteria/client_packet.go" <<'PY'
+import sys
+
+path = sys.argv[1]
+src = open(path).read()
+
+old = """func (c *Client) handleMessage(conn *clientQUICConnection, data []byte) error {
+	message := allocMessage()
+	err := decodeUDPMessage(message, data)
+	if err != nil {
+		message.releaseMessage()
+		return E.Cause(err, "decode UDP message")
+	}
+	conn.handleUDPMessage(message)
+	return nil
+}"""
+
+new = """func (c *Client) handleMessage(conn *clientQUICConnection, data []byte) error {
+	for _, payload := range conn.fecDec.Feed(data) {
+		message := allocMessage()
+		err := decodeUDPMessage(message, payload)
+		if err != nil {
+			message.releaseMessage()
+			// Ignore malformed/stale recovered frames instead of tearing down
+			// the entire QUIC connection (matches hysteria-1.3.5-0rtt v5).
+			continue
+		}
+		conn.handleUDPMessage(message)
+	}
+	return nil
+}"""
+
+if old not in src:
+    raise SystemExit("FAIL: anchor not found: client_packet.go handleMessage")
+open(path, "w").write(src.replace(old, new, 1))
+print("client_packet.go patched")
 PY
 
 echo "==> reserving outer header in UDP fragment budget (service.go)"
@@ -453,8 +519,7 @@ must("""		udpConn := newUDPPacketConn(ctx, s.quicConn, func() {
 
 must("""func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
 """,
-"""// udpOuterHeaderLen reports the bytes the packet obfuscation layer prepends.
-func (s *serverSession[U]) udpOuterHeaderLen() int {
+"""func (s *serverSession[U]) udpOuterHeaderLen() int {
 	if s.xplusPassword != "" {
 		return wechatXPlusSaltLen
 	}
@@ -469,7 +534,7 @@ open(path, "w").write(src)
 print("service.go patched")
 PY
 
-echo "==> reserving outer header in UDP fragment budget + DatagramTooLarge fallback (packet.go)"
+echo "==> wiring v5 FEC encoder and header budgets into packet.go"
 python3 - "$SQ/hysteria/packet.go" <<'PY'
 import sys
 
@@ -486,8 +551,9 @@ must("""	udpMTU          int
 """,
 """	udpMTU          int
 	outerHeader     int
+	fecEnc          *fecEncoder
 """,
-     "udpPacketConn.outerHeader field")
+     "udpPacketConn fields")
 
 must("""func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, onDestroy func()) *udpPacketConn {
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -504,15 +570,26 @@ must("""func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, onDestro
 }
 """,
 """func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, onDestroy func()) *udpPacketConn {
-	return newUDPPacketConnWithHeader(ctx, quicConn, 0, onDestroy)
+	return newUDPPacketConnWithHeaderAndFEC(ctx, quicConn, 0, nil, onDestroy)
 }
 
 func newUDPPacketConnWithHeader(ctx context.Context, quicConn *quic.Conn, outerHeader int, onDestroy func()) *udpPacketConn {
+	return newUDPPacketConnWithHeaderAndFEC(ctx, quicConn, outerHeader, nil, onDestroy)
+}
+
+func newUDPPacketConnWithHeaderAndFEC(ctx context.Context, quicConn *quic.Conn, outerHeader int, fecEnc *fecEncoder, onDestroy func()) *udpPacketConn {
 	ctx, cancel := context.WithCancelCause(ctx)
 	const udpFragmentBase = 1150
-	udpMTU := udpFragmentBase - outerHeader
+	reserve := outerHeader
+	if fecEnc != nil {
+		reserve += fecMaxWireOverhead
+	}
+	udpMTU := udpFragmentBase - reserve
 	if udpMTU < 64 {
-		udpMTU = udpFragmentBase
+		udpMTU = udpFragmentBase - fecMaxWireOverhead
+	}
+	if udpMTU < 64 {
+		udpMTU = 64
 	}
 	return &udpPacketConn{
 		ctx:          ctx,
@@ -521,6 +598,7 @@ func newUDPPacketConnWithHeader(ctx context.Context, quicConn *quic.Conn, outerH
 		data:         make(chan *udpMessage, 64),
 		udpMTU:       udpMTU,
 		outerHeader:  outerHeader,
+		fecEnc:       fecEnc,
 		defragger:    newUDPDefragger(),
 		onDestroy:    onDestroy,
 		readDeadline: pipe.MakeDeadline(),
@@ -528,14 +606,21 @@ func newUDPPacketConnWithHeader(ctx context.Context, quicConn *quic.Conn, outerH
 }
 
 func (c *udpPacketConn) safeFragBudget(maxDatagramPayloadSize int64) int {
-	budget := int(maxDatagramPayloadSize) - 3 - c.outerHeader
+	reserve := 3 + c.outerHeader
+	if c.fecEnc != nil {
+		reserve += fecMaxWireOverhead
+	}
+	budget := int(maxDatagramPayloadSize) - reserve
 	if budget < 64 {
-		return int(maxDatagramPayloadSize) - 3
+		budget = int(maxDatagramPayloadSize) - 3 - fecMaxWireOverhead
+	}
+	if budget < 64 {
+		budget = 64
 	}
 	return budget
 }
 """,
-     "udpMTU header reserve + safeFragBudget")
+     "newUDPPacketConnWithHeaderAndFEC + safeFragBudget")
 
 must("""	var tooLargeErr *quic.DatagramTooLargeError
 	if !errors.As(err, &tooLargeErr) || int(tooLargeErr.MaxDatagramPayloadSize-3) <= message.headerSize() {
@@ -572,6 +657,21 @@ must("""	var tooLargeErr *quic.DatagramTooLargeError
 	err = c.writePackets(fragUDPMessage(message, fragBudget))
 """,
      "WriteTo DatagramTooLarge fallback")
+
+must("""func (c *udpPacketConn) writePacket(message *udpMessage) error {
+	buffer := message.pack()
+	defer buffer.Release()
+	return c.quicConn.SendDatagram(buffer.Bytes())
+}""",
+"""func (c *udpPacketConn) writePacket(message *udpMessage) error {
+	buffer := message.pack()
+	defer buffer.Release()
+	if c.fecEnc != nil {
+		return c.fecEnc.Send(buffer.Bytes())
+	}
+	return c.quicConn.SendDatagram(buffer.Bytes())
+}""",
+     "writePacket uses fecEnc")
 
 open(path, "w").write(src)
 print("packet.go patched")

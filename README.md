@@ -1,12 +1,12 @@
 # SFA-1.14.5-cn
 
-sing-box for Android（SFA）定制构建：**内置两个规则集**（`geoip-cn` + `gfwlist`）、修复热重载 fd 泄漏与首次导入校验、并新增 **hysteria v1 定制版（`wechat-video` + 协议 v4 + 0-RTT）** 支持。
+sing-box for Android（SFA）定制构建：**内置两个规则集**（`geoip-cn` + `gfwlist`）、修复热重载 fd 泄漏与首次导入校验、并新增 **hysteria v1 定制版（`wechat-video` + 协议 v5（含 Cauchy RS FEC） + 0-RTT）** 支持。
 
 仓库名 `SFA-1.14.5-cn` 为历史命名，当前构建版本如下：
 
 | 组件 | 版本 |
 |---|---|
-| sing-box 内核 | `v1.14.11`（显示名 `v1.14.11-hy1`） |
+| sing-box 内核 | `v1.14.11`（显示名 `v1.14.11-hy2`） |
 | SFA | `80b0d5b`（1.14.8 / versionCode 754） |
 | sing-quic / quic-go | 自动跟随 `sing-box/go.mod`（无版本锁定） |
 | Go | `1.26.8` |
@@ -45,9 +45,9 @@ sing-box for Android（SFA）定制构建：**内置两个规则集**（`geoip-c
 
 ### 1. hysteria v1 定制版（`scripts/apply-hysteria1.sh` + `scripts/wechat.go`）
 - `wechat-video` 13 字节微信视频头 + 内联 XPlus（CSPRNG 随机 salt，保持数据报边界）
-- 协议 v4（`ProtocolVersion = 4` + `ClientRequest.UDPSessionID`）
+- 协议 v5（含 Cauchy RS FEC）（`ProtocolVersion = 5` + `ClientRequest.UDPSessionID`）
 - 0-RTT `ListenPacket`：客户端本地分配唯一非零 `sessionID`，会话结束才释放 stream pin
-- 外层开销完整预留：开启 `obfs` 时按 **13 + 16 = 29 字节** 扣减 `InitialPacketSize`、`udpMTU` 和 `DatagramTooLargeError` 回退分片预算
+- 外层开销完整预留：开启 `obfs` 时按 **13 + 16 = 29 字节外层混淆 + 10 字节 FEC** 扣减 `InitialPacketSize`、`udpMTU` 和 `DatagramTooLargeError` 回退分片预算
 
 ### 2. SFA Kotlin 定制（`scripts/patch.py` + `overlay/`）
 - 内置双规则集管理与设置页（`GeoIPRuleSet.kt` / `GeoIPSettingsScreen.kt`，所有文件操作经 `Mutex` 串行化，自动校验 SRS 魔数、升级时刷新未覆盖的内置副本、原子 `renameTo` 替换、重置时正确清除远程版本/时间并上报异常）

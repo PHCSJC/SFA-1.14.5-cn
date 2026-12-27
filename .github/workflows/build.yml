@@ -1,6 +1,6 @@
 name: Build SFA-1.14.5-cn
 
-# Minimal build: hysteria v1 定制版 (wechat-video obfs + protocol v4) and
+# Minimal build: hysteria v1 定制版 (wechat-video obfs + protocol v5 + 0-RTT + Cauchy RS FEC) and
 # hysteria v2 only. See scripts/build-libbox.sh for why the tag set is just
 # `with_gvisor,with_quic`.
 
@@ -32,7 +32,7 @@ env:
   # (hysteria v1 wechat-video + protocol v4), so calling it plain "v1.14.10"
   # would misreport what is running.
   SING_BOX_REF: ${{ github.event.inputs.sing_box_ref || 'v1.14.11' }}
-  SING_BOX_VERSION: ${{ github.event.inputs.sing_box_ref && format('{0}-hy1', github.event.inputs.sing_box_ref) || 'v1.14.11-hy1' }}
+  SING_BOX_VERSION: ${{ github.event.inputs.sing_box_ref && format('{0}-hy2', github.event.inputs.sing_box_ref) || 'v1.14.11-hy2' }}
   SFA_REF: ${{ github.event.inputs.sfa_ref || '80b0d5b' }}
   GO_VERSION: '1.26.8'
   JAVA_VERSION: '17'
@@ -369,7 +369,7 @@ jobs:
           body: |
             sing-box `${{ env.SING_BOX_VERSION }}` (upstream `${{ env.SING_BOX_REF }}`) + SFA `${{ env.SFA_REF }}`
 
-            Minimal build: hysteria v1 (wechat-video obfs + protocol v4) and
+            Minimal build: hysteria v1 (wechat-video obfs + protocol v5 + 0-RTT + Cauchy RS FEC) and
             hysteria v2 only. Tags: `with_gvisor,with_quic`.
 
             Two variants, same signing identity, mutually upgradeable:
