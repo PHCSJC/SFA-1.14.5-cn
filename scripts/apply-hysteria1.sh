@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Applies the hysteria v1 定制版 (wechat-video + protocol v5 + 0-RTT + Cauchy RS FEC) support.
+# Applies the hysteria v1 定制版 (wechat-video / wzry + protocol v5 + 0-RTT + Cauchy RS FEC) support.
 #
 # Matches PHCSJC/hysteria-1.3.5-0rtt:
 #   1. `protocol: wechat-video` — 13-byte fake WeChat video header (+ optional 16B XPlus salt).
-#   2. protocol version 5 — 0-RTT UDP session IDs (from v4) + systematic Cauchy RS
+#   2. `protocol: wzry` — asymmetric 22B uplink / 14B downlink headers (+ optional 16B XPlus salt).
+#   3. protocol version 5 — 0-RTT UDP session IDs (from v4) + systematic Cauchy RS
 #      FEC framing around every QUIC datagram (v5).
 #
 # Usage: apply-hysteria1.sh <sing-quic-dir>
@@ -22,8 +23,10 @@ fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-echo "==> copying wechat.go and fec.go"
+echo "==> copying wechat.go, wzry.go, wzry_test.go, and fec.go"
 cp "$HERE/wechat.go" "$SQ/hysteria/wechat.go"
+cp "$HERE/wzry.go" "$SQ/hysteria/wzry.go"
+cp "$HERE/wzry_test.go" "$SQ/hysteria/wzry_test.go"
 cp "$HERE/fec.go" "$SQ/hysteria/fec.go"
 
 echo "==> bumping hysteria v1 protocol version to 5"
@@ -144,6 +147,8 @@ must("""		if c.xplusPassword == "" {
 """		switch c.protocol {
 		case "wechat-video":
 			return NewWeChatConn(udpConn, c.xplusPassword), nil
+		case "wzry":
+			return NewWzryConn(udpConn, c.xplusPassword), nil
 		case "faketcp":
 			return nil, E.New("hysteria v1 faketcp is not supported on this build")
 		default:
@@ -158,9 +163,14 @@ must("""		if c.xplusPassword == "" {
 must("""	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
 """,
 """	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
-	if options.Protocol == "wechat-video" {
-		// Reserve full outer overhead (13B WeChat header + optional 16B XPlus salt).
+	if options.Protocol == "wechat-video" || options.Protocol == "wzry" {
+		// Reserve full outer overhead:
+		//   wechat-video: 13B header (+ optional 16B XPlus salt = 29B)
+		//   wzry:         22B uplink header (+ optional 16B XPlus salt = 38B)
 		reserve := wechatHeaderLen
+		if options.Protocol == "wzry" {
+			reserve = wzryUpHeaderLen
+		}
 		if options.XPlusPassword != "" {
 			reserve += wechatXPlusSaltLen
 		}
@@ -437,6 +447,11 @@ func (c *Client) udpOuterHeaderLen() int {
 			return wechatHeaderLen + wechatXPlusSaltLen
 		}
 		return wechatHeaderLen
+	case "wzry":
+		if c.xplusPassword != "" {
+			return wzryUpHeaderLen + wechatXPlusSaltLen
+		}
+		return wzryUpHeaderLen
 	default:
 		if c.xplusPassword != "" {
 			return wechatXPlusSaltLen
@@ -700,7 +715,7 @@ if "Protocol    string" not in src:
     src = src.replace(anchor,
         '\tObfs        string                          `json:"obfs,omitempty"`\n'
         '\t// Protocol selects the hysteria v1 packet obfuscation layer.\n'
-        '\t// Supported: "wechat-video". Empty keeps plain QUIC (Obfs only).\n'
+        '\t// Supported: "wechat-video", "wzry". Empty keeps plain QUIC (Obfs only).\n'
         '\tProtocol    string                          `json:"protocol,omitempty"`\n'
         '\tAuth        []byte                          `json:"auth,omitempty"`\n', 1)
     open(opt_path, "w").write(src)

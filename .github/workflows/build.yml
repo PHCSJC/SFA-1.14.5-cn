@@ -1,6 +1,6 @@
 name: Build SFA-1.14.5-cn
 
-# Minimal build: hysteria v1 定制版 (wechat-video obfs + protocol v5 + 0-RTT + Cauchy RS FEC) and
+# Minimal build: hysteria v1 定制版 (wechat-video / wzry obfs + protocol v5 + 0-RTT + Cauchy RS FEC) and
 # hysteria v2 only. See scripts/build-libbox.sh for why the tag set is just
 # `with_gvisor,with_quic`.
 
@@ -32,7 +32,7 @@ env:
   # (hysteria v1 wechat-video + protocol v4), so calling it plain "v1.14.10"
   # would misreport what is running.
   SING_BOX_REF: ${{ github.event.inputs.sing_box_ref || 'v1.14.11' }}
-  SING_BOX_VERSION: ${{ github.event.inputs.sing_box_ref && format('{0}-hy2', github.event.inputs.sing_box_ref) || 'v1.14.11-hy2' }}
+  SING_BOX_VERSION: ${{ github.event.inputs.sing_box_ref && format('{0}-hy3', github.event.inputs.sing_box_ref) || 'v1.14.11-hy3' }}
   SFA_REF: ${{ github.event.inputs.sfa_ref || '80b0d5b' }}
   GO_VERSION: '1.26.8'
   JAVA_VERSION: '17'
@@ -170,6 +170,7 @@ jobs:
           sed -i "\|replace github.com/sagernet/sing-quic|d" sing-box/go.mod
           echo "replace github.com/sagernet/sing-quic => $GITHUB_WORKSPACE/sing-quic" >> sing-box/go.mod
           bash "$GITHUB_WORKSPACE/build/scripts/apply-hysteria1.sh" "$PWD/sing-quic"
+          (cd "$PWD/sing-quic/hysteria" && go test -v -race ./wechat.go ./wzry.go ./wzry_test.go)
           cd sing-box
           grep -n 'replace github.com/sagernet/sing-quic' go.mod
           go mod tidy >/dev/null 2>&1 || true
@@ -369,7 +370,7 @@ jobs:
           body: |
             sing-box `${{ env.SING_BOX_VERSION }}` (upstream `${{ env.SING_BOX_REF }}`) + SFA `${{ env.SFA_REF }}`
 
-            Minimal build: hysteria v1 (wechat-video obfs + protocol v5 + 0-RTT + Cauchy RS FEC) and
+            Minimal build: hysteria v1 (wechat-video / wzry obfs + protocol v5 + 0-RTT + Cauchy RS FEC) and
             hysteria v2 only. Tags: `with_gvisor,with_quic`.
 
             Two variants, same signing identity, mutually upgradeable:
