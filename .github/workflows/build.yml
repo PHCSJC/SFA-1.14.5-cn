@@ -17,11 +17,11 @@ on:
       sing_box_ref:
         description: 'sing-box tag to build libbox from'
         required: false
-        default: 'v1.14.11'
+        default: 'v1.14.12'
       sfa_ref:
         description: 'SFA tag/branch/commit to build the APK from'
         required: false
-        default: '80b0d5b'
+        default: '8565ad8b'
 
 env:
   # Two separate things on purpose:
@@ -31,10 +31,10 @@ env:
   # They differ because this build carries changes upstream does not have
   # (hysteria v1 wechat-video + protocol v4), so calling it plain "v1.14.10"
   # would misreport what is running.
-  SING_BOX_REF: ${{ github.event.inputs.sing_box_ref || 'v1.14.11' }}
-  SING_BOX_VERSION: ${{ github.event.inputs.sing_box_ref && format('{0}-hy4', github.event.inputs.sing_box_ref) || 'v1.14.11-hy4' }}
-  SFA_REF: ${{ github.event.inputs.sfa_ref || '80b0d5b' }}
-  GO_VERSION: '1.26.8'
+  SING_BOX_REF: ${{ github.event.inputs.sing_box_ref || 'v1.14.12' }}
+  SING_BOX_VERSION: ${{ github.event.inputs.sing_box_ref && format('{0}-hy1', github.event.inputs.sing_box_ref) || 'v1.14.12-hy1' }}
+  SFA_REF: ${{ github.event.inputs.sfa_ref || '8565ad8b' }}
+  GO_VERSION: '1.26.12'
   JAVA_VERSION: '17'
   # gomobile must be the sagernet fork; the stock one fails to link against
   # Go 1.26 with `invalid reference to os.checkPidfdOnce`.
@@ -60,7 +60,7 @@ env:
 
 jobs:
   libbox:
-    name: Build libbox (${{ github.event.inputs.sing_box_ref || 'v1.14.11' }})
+    name: Build libbox (${{ github.event.inputs.sing_box_ref || 'v1.14.12' }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
